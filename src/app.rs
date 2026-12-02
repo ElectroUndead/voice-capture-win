@@ -1,5 +1,5 @@
 //! Application state machine: hotkey -> capture -> recognise -> paste, plus
-//! tray menu actions and background model/server management.
+//! tray menu actions and background model management.
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::Receiver;
@@ -17,7 +17,6 @@ use crate::audio::{self, Recorder};
 use crate::history::{self, Entry};
 use crate::hotkey::{self, HookEvent};
 use crate::overlay::{self, Phase};
-use crate::server::ServerHandle;
 use crate::settings::{Hotkey, Settings};
 use crate::stt::{self, Engine};
 use crate::tray;
@@ -33,7 +32,6 @@ pub const CMD_MIC_BASE: usize = 11;
 pub const CMD_HISTORY_INSERT: usize = 40;
 pub const CMD_HISTORY_COPY: usize = 41;
 pub const CMD_HISTORY_BASE: usize = 50;
-pub const CMD_SERVER_TOGGLE: usize = 70;
 pub const CMD_MODEL_DOWNLOAD: usize = 71;
 pub const CMD_MODELS_FOLDER: usize = 72;
 pub const CMD_OPEN_LOG: usize = 73;
@@ -51,7 +49,6 @@ pub struct App {
     pub generation: AtomicU64,
     pub preview: Mutex<String>,
     pub downloading: AtomicBool,
-    pub server: Mutex<Option<ServerHandle>>,
     pub hook_rx: Mutex<Option<Receiver<HookEvent>>>,
     pub quitting: AtomicBool,
 }
@@ -68,7 +65,6 @@ impl App {
             generation: AtomicU64::new(0),
             preview: Mutex::new(String::new()),
             downloading: AtomicBool::new(false),
-            server: Mutex::new(None),
             hook_rx: Mutex::new(None),
             quitting: AtomicBool::new(false),
         })
@@ -112,7 +108,7 @@ impl App {
         ));
     }
 
-    /// Loads the model and starts the HTTP server if enabled.
+    /// Loads the recognition model in the background.
     pub fn bootstrap(self: &Arc<Self>) {
         let app = Arc::clone(self);
         std::thread::Builder::new()
@@ -134,7 +130,6 @@ impl App {
                     log_warn("no model installed yet; dictation disabled until download");
                     app.update_tip();
                 }
-                app.apply_server();
             })
             .ok();
     }
@@ -386,40 +381,6 @@ impl App {
         }
     }
 
-    pub fn apply_server(self: &Arc<Self>) {
-        let (enabled, port) = match self.settings.lock() {
-            Ok(guard) => (guard.server_enabled, guard.server_port),
-            Err(_) => return,
-        };
-        let mut guard = self.server.lock().expect("server");
-        if enabled {
-            let needs_restart = guard
-                .as_ref()
-                .map(|handle| handle.port != port)
-                .unwrap_or(false);
-            if needs_restart {
-                if let Some(handle) = guard.take() {
-                    handle.stop();
-                }
-            }
-            if guard.is_none() {
-                match crate::server::start(
-                    Arc::clone(&self.engine),
-                    Arc::clone(&self.settings),
-                    port,
-                ) {
-                    Ok(handle) => {
-                        log_info(&format!("ASR server started on port {port}"));
-                        *guard = Some(handle);
-                    }
-                    Err(err) => log_error(&format!("cannot start ASR server: {err}")),
-                }
-            }
-        } else if let Some(handle) = guard.take() {
-            handle.stop();
-            log_info("ASR server disabled");
-        }
-    }
 
     pub fn download_model(self: &Arc<Self>) {
         if self.downloading.swap(true, Ordering::SeqCst) {
@@ -490,11 +451,6 @@ impl App {
         overlay::hide();
         tray::remove();
         hotkey::quit();
-        if let Ok(mut guard) = self.server.lock() {
-            if let Some(handle) = guard.take() {
-                handle.stop();
-            }
-        }
         let hwnd = self.hwnd();
         if !hwnd.is_invalid() {
             unsafe {
@@ -606,12 +562,6 @@ impl App {
                 append(menu, CMD_HISTORY_BASE + index, MF_STRING, &format!("· {preview}"));
             }
             append(menu, 0, MF_SEPARATOR, "");
-            append(
-                menu,
-                CMD_SERVER_TOGGLE,
-                menu_flags(true, settings.server_enabled),
-                &format!("Сервер 127.0.0.1:{} ", settings.server_port),
-            );
             if stt::detect_model_for(&util::models_root(), &settings.model).is_none() {
                 append(menu, CMD_MODEL_DOWNLOAD, MF_STRING, "Скачать модель GigaAM…");
             }
@@ -679,16 +629,6 @@ impl App {
                 if let Some(text) = self.last_text() {
                     win::set_clipboard_text(&text);
                 }
-            }
-            CMD_SERVER_TOGGLE => {
-                let enabled = {
-                    let mut settings = self.settings.lock().expect("settings");
-                    settings.server_enabled = !settings.server_enabled;
-                    settings.save();
-                    settings.server_enabled
-                };
-                self.apply_server();
-                log_info(&format!("ASR server enabled = {enabled}"));
             }
             CMD_MODEL_DOWNLOAD => self.download_model(),
             CMD_MODELS_FOLDER => self.open_models_folder(),

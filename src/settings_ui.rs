@@ -7,11 +7,12 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetStockObject, DEFAULT_GUI_FONT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
+    KillTimer, SetTimer,
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetDlgItem, GetWindowLongPtrW, WINDOW_STYLE,
     LoadCursorW, RegisterClassW, SendMessageW, SetWindowLongPtrW, SetWindowTextW, ShowWindow,
     BM_GETCHECK, BM_SETCHECK, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST,
     CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, IDC_ARROW, SW_SHOW,
-    WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION,
+    WM_CLOSE, WM_COMMAND, WM_TIMER, WM_CREATE, WM_DESTROY, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION,
     WS_CHILD, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
@@ -25,12 +26,12 @@ const ID_HOTKEY_BUTTON: i32 = 2;
 const ID_MIC_COMBO: i32 = 4;
 const ID_MODEL_COMBO: i32 = 6;
 const ID_AUTOPASTE: i32 = 7;
-const ID_SERVER: i32 = 8;
 const ID_SAVE: i32 = 9;
 const ID_CANCEL: i32 = 10;
 const ID_STATUS: i32 = 11;
 
 static SETTINGS_HWND: AtomicIsize = AtomicIsize::new(0);
+const STATUS_TIMER: usize = 1;
 
 struct Ui {
     app: Arc<App>,
@@ -218,22 +219,11 @@ fn build(window: HWND, app: &Arc<App>, hotkey: Hotkey, devices: Vec<String>) {
         22,
         ID_AUTOPASTE,
     );
-    child(
-        window,
-        button_class,
-        "Локальный сервер 127.0.0.1:8791",
-        WS_TABSTOP | WINDOW_STYLE(3),
-        18,
-        222,
-        360,
-        22,
-        ID_SERVER,
-    );
 
-    child(window, font_class, "", Default::default(), 18, 252, 340, 18, ID_STATUS);
+    child(window, font_class, "", Default::default(), 16, 228, 414, 18, ID_STATUS);
 
-    child(window, button_class, "Сохранить", WS_TABSTOP, 190, 282, 120, 28, ID_SAVE);
-    child(window, button_class, "Отмена", WS_TABSTOP, 320, 282, 100, 28, ID_CANCEL);
+    child(window, button_class, "Сохранить", WS_TABSTOP, 190, 254, 120, 28, ID_SAVE);
+    child(window, button_class, "Отмена", WS_TABSTOP, 320, 254, 100, 28, ID_CANCEL);
 
     // Populate combos.
     combo_add(window, ID_MIC_COMBO, "По умолчанию (системный)");
@@ -243,7 +233,7 @@ fn build(window: HWND, app: &Arc<App>, hotkey: Hotkey, devices: Vec<String>) {
     combo_add(window, ID_MODEL_COMBO, "GigaAM v4 (рекомендуется)");
     combo_add(window, ID_MODEL_COMBO, "GigaAM v3 (русский)");
 
-    let (mic_index, model_index, auto_paste, server) = {
+    let (mic_index, model_index, auto_paste) = {
         let settings = app.settings.lock().expect("settings");
         let mic_index = settings
             .microphone
@@ -252,23 +242,36 @@ fn build(window: HWND, app: &Arc<App>, hotkey: Hotkey, devices: Vec<String>) {
             .map(|index| index as i32 + 1)
             .unwrap_or(0);
         let model_index = if settings.model == "v3" { 1 } else { 0 };
-        (mic_index, model_index, settings.auto_paste, settings.server_enabled)
+        (mic_index, model_index, settings.auto_paste)
     };
     combo_select(window, ID_MIC_COMBO, mic_index);
     combo_select(window, ID_MODEL_COMBO, model_index);
     set_check(window, ID_AUTOPASTE, auto_paste);
-    set_check(window, ID_SERVER, server);
-    let ready = if app.engine.is_ready() { "модель загружена" } else { "модель не загружена" };
-    let server_state = if server { "сервер включён" } else { "сервер выключен" };
+    refresh_status(window, app);
+}
+
+/// Re-reads the engine state so the line stays true while the model loads.
+fn refresh_status(window: HWND, app: &Arc<App>) {
+    let ready = if app.engine.is_ready() {
+        "загружена"
+    } else {
+        "не загружена"
+    };
     set_text(
         window,
         ID_STATUS,
-        &format!("Модель: {ready} · {server_state} · журнал: %LOCALAPPDATA%\\VoiceCapture"),
+        &format!("Модель: {ready} · журнал: %LOCALAPPDATA%\\VoiceCapture"),
     );
 }
 
 unsafe extern "system" fn wnd_proc(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
+        WM_TIMER => {
+            if let Some(state) = ui(window) {
+                refresh_status(window, &state.app);
+            }
+            LRESULT(0)
+        }
         WM_COMMAND => {
             let id = (wparam.0 & 0xFFFF) as i32;
             match id {
@@ -294,6 +297,7 @@ unsafe extern "system" fn wnd_proc(window: HWND, msg: u32, wparam: WPARAM, lpara
             LRESULT(0)
         }
         WM_DESTROY => {
+            let _ = unsafe { KillTimer(window, STATUS_TIMER) };
             hotkey::set_capturing(false);
             let ptr = unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) } as *mut Ui;
             if !ptr.is_null() {
@@ -317,34 +321,28 @@ fn save(window: HWND) {
     let mic_index = combo_index(window, ID_MIC_COMBO);
     let model_index = combo_index(window, ID_MODEL_COMBO);
     let auto_paste = check(window, ID_AUTOPASTE);
-    let server = check(window, ID_SERVER);
     let mic = if mic_index <= 0 {
         None
     } else {
         state.devices.get(mic_index as usize - 1).cloned()
     };
     let model = if model_index == 1 { "v3" } else { "v4" };
-    let (model_changed, server_changed) = {
+    let model_changed = {
         let mut settings = match state.app.settings.lock() {
             Ok(settings) => settings,
             Err(_) => return,
         };
         let model_changed = settings.model != model;
-        let server_changed = settings.server_enabled != server;
         settings.microphone = mic;
         settings.model = model.to_string();
         settings.auto_paste = auto_paste;
-        settings.server_enabled = server;
         settings.hotkey = state.hotkey.clone();
         settings.save();
-        (model_changed, server_changed)
+        model_changed
     };
     hotkey::update_hotkey(state.hotkey.clone());
     if model_changed {
         state.app.apply_model();
-    }
-    if server_changed {
-        state.app.apply_server();
     }
     state.app.update_tip();
     let _ = unsafe { DestroyWindow(window) };
@@ -380,7 +378,7 @@ pub fn open(app: Arc<App>) {
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             460,
-            336,
+            322,
             None,
             None,
             windows::Win32::Foundation::HINSTANCE(instance.0),
@@ -408,6 +406,7 @@ pub fn open(app: Arc<App>) {
         let state = &*raw;
         build(window, &state.app, state.hotkey.clone(), state.devices.clone());
         SETTINGS_HWND.store(window.0 as isize, Ordering::SeqCst);
+        let _ = SetTimer(window, STATUS_TIMER, 700, None);
         let _ = ShowWindow(window, SW_SHOW);
         let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(window);
     }
