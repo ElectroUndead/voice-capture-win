@@ -155,6 +155,7 @@ impl App {
                 *self.recorder.lock().expect("recorder") = Some(recorder);
                 self.engine.dictation_busy.store(true, Ordering::SeqCst);
                 hotkey::set_recording(true);
+                tray::set_active(true);
                 let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
                 overlay::show(Phase::Recording, "", 0.0, 0.0);
                 self.update_tip();
@@ -236,6 +237,7 @@ impl App {
         }
         self.generation.fetch_add(1, Ordering::SeqCst);
         hotkey::set_recording(false);
+        tray::set_active(false);
         let samples = self
             .recorder
             .lock()
@@ -331,6 +333,7 @@ impl App {
         overlay::show(Phase::Error, message, 0.0, 0.0);
         self.engine.dictation_busy.store(false, Ordering::SeqCst);
         hotkey::set_recording(false);
+        tray::set_active(false);
         self.state.store(STATE_IDLE, Ordering::SeqCst);
         self.update_tip();
         self.hide_later(2200);
@@ -354,6 +357,7 @@ impl App {
         log_info("dictation cancelled");
         self.generation.fetch_add(1, Ordering::SeqCst);
         hotkey::set_recording(false);
+        tray::set_active(false);
         if let Ok(mut guard) = self.recorder.lock() {
             if let Some(recorder) = guard.take() {
                 recorder.stop();

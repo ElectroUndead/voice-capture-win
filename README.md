@@ -31,6 +31,26 @@ The same binary also serves an OpenAI-compatible speech-to-text endpoint on
 - **Long dictation**: audio is split at the quietest point near the 18 s mark and the
   pieces are transcribed in sequence.
 
+## Icons and design
+
+One icon set is generated from the artwork of the macOS app (`Resources/AppIcon.svg`) by
+`scripts/make_icons.py` (Pillow):
+
+| File | Used for |
+| --- | --- |
+| `assets/icon.ico` | the exe itself (embedded by `winresource` in `build.rs`), taskbar, Alt+Tab, window title bars |
+| `assets/tray-idle.ico` | tray icon when idle |
+| `assets/tray-recording.ico` | tray icon while recording |
+| `assets/icon-256.png` | preview |
+
+Regenerate with `python scripts/make_icons.py`; the build embeds `assets/icon.ico`
+automatically, so the file manager, taskbar, Alt+Tab and every dialog show the same badge.
+
+The process is per-monitor DPI aware: the overlay and the settings window scale with the
+display instead of being stretched by Windows. The overlay is a 600×112 rounded card with
+a status dot, a level meter and a two-line live preview; the settings window uses Segoe UI
+throughout and shows model and server state live.
+
 ## Requirements
 
 - Windows 10/11 x64.

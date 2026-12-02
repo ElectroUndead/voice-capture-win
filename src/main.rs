@@ -5,6 +5,7 @@ mod app;
 mod audio;
 mod history;
 mod hotkey;
+mod icon;
 mod overlay;
 mod server;
 mod settings;
@@ -193,7 +194,18 @@ fn download_model_cli() {
     }
 }
 
+/// Makes the process DPI aware so Windows does not bitmap-scale the whole UI.
+fn enable_dpi_awareness() {
+    use windows::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+    };
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
 fn run_gui(open_settings: bool) {
+    enable_dpi_awareness();
     let settings = Settings::load();
     let engine = Engine::new();
     let app = App::new(engine, settings.clone());
@@ -237,6 +249,7 @@ fn run_gui(open_settings: bool) {
             }
         };
         app.hwnd.store(window.0 as isize, std::sync::atomic::Ordering::SeqCst);
+        icon::apply_window_icon(window);
         tray::install(
             window,
             &format!(

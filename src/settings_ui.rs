@@ -6,9 +6,11 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetStockObject, DEFAULT_GUI_FONT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetDlgItem, GetWindowLongPtrW, WINDOW_STYLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetDlgItem, GetWindowLongPtrW,
     LoadCursorW, RegisterClassW, SendMessageW, SetWindowLongPtrW, SetWindowTextW, ShowWindow,
+    WINDOW_STYLE,
     BM_GETCHECK, BM_SETCHECK, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST,
     CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GetClientRect, GetWindowRect, GWLP_USERDATA,
     IDC_ARROW, SW_SHOW, SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
@@ -31,8 +33,15 @@ const ID_SAVE: i32 = 9;
 const ID_CANCEL: i32 = 10;
 const ID_STATUS: i32 = 11;
 
-const CLIENT_WIDTH: i32 = 460;
-const CLIENT_HEIGHT: i32 = 326;
+const CLIENT_WIDTH: i32 = 480;
+const CLIENT_HEIGHT: i32 = 384;
+
+/// One font for the whole window, created in `build` and applied to every control.
+static UI_FONT: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+fn dpi_scale(window: HWND) -> f32 {
+    (unsafe { GetDpiForWindow(window) }.max(96) as f32) / 96.0
+}
 
 static SETTINGS_HWND: AtomicIsize = AtomicIsize::new(0);
 
@@ -80,7 +89,12 @@ fn child(
             None,
         )
         .unwrap_or_default();
-        let font = GetStockObject(DEFAULT_GUI_FONT);
+        let own = UI_FONT.load(std::sync::atomic::Ordering::SeqCst);
+        let font = if own != 0 {
+            windows::Win32::Graphics::Gdi::HFONT(own as *mut std::ffi::c_void)
+        } else {
+            windows::Win32::Graphics::Gdi::HFONT(GetStockObject(DEFAULT_GUI_FONT).0)
+        };
         let _ = SendMessageW(
             hwnd,
             WM_SETFONT,
@@ -157,20 +171,52 @@ fn set_check(hwnd: HWND, id: i32, on: bool) {
 }
 
 fn build(window: HWND, app: &Arc<App>, hotkey: Hotkey, devices: Vec<String>) {
-    let font_class = windows::core::w!("STATIC");
+    let static_class = windows::core::w!("STATIC");
     let button_class = windows::core::w!("BUTTON");
     let combo_class = windows::core::w!("COMBOBOX");
 
-    child(window, font_class, "Клавиша записи (удерживать):", Default::default(), 18, 18, 250, 18, 0);
+    let scale = dpi_scale(window);
+    let u = |value: i32| (value as f32 * scale).round() as i32;
+    let pad = u(24);
+    let field_h = u(32);
+    let label_h = u(17);
+    let row_gap = u(52);
+    let field_w = u(432);
+    let half_w = u(206);
+
+    // Segoe UI at 10 pt, scaled for the monitor the window opened on.
+    let font = unsafe {
+        windows::Win32::Graphics::Gdi::CreateFontW(
+            -u(14),
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            5,
+            0,
+            windows::core::w!("Segoe UI"),
+        )
+    };
+    UI_FONT.store(font.0 as isize, std::sync::atomic::Ordering::SeqCst);
+
+    let mut y = pad;
+    child(window, static_class, "Клавиша записи (удерживать)", Default::default(), pad, y, field_w, label_h, 0);
+    y += u(21);
     child(
         window,
-        font_class,
+        static_class,
         &hotkey.describe(),
-        WS_BORDER,
-        18,
-        40,
-        200,
-        24,
+        WS_BORDER | WINDOW_STYLE(0x0200), // SS_CENTERIMAGE: text vertically centred
+        pad,
+        y,
+        half_w,
+        field_h,
         ID_HOTKEY_LABEL,
     );
     child(
@@ -178,66 +224,103 @@ fn build(window: HWND, app: &Arc<App>, hotkey: Hotkey, devices: Vec<String>) {
         button_class,
         "Изменить…",
         WS_TABSTOP,
-        228,
-        40,
-        130,
-        24,
+        pad + half_w + u(12),
+        y,
+        field_w - half_w - u(12),
+        field_h,
         ID_HOTKEY_BUTTON,
     );
+    y += row_gap;
 
-    child(window, font_class, "Микрофон:", Default::default(), 18, 78, 200, 18, 0);
+    child(window, static_class, "Микрофон", Default::default(), pad, y, field_w, label_h, 0);
+    y += u(21);
     child(
         window,
         combo_class,
         "",
         WINDOW_STYLE(CBS_DROPDOWNLIST as u32) | WS_TABSTOP,
-        18,
-        98,
-        340,
-        200,
+        pad,
+        y,
+        field_w,
+        u(260),
         ID_MIC_COMBO,
     );
+    y += row_gap;
 
-    child(window, font_class, "Модель распознавания:", Default::default(), 18, 136, 250, 18, 0);
+    child(window, static_class, "Модель распознавания", Default::default(), pad, y, field_w, label_h, 0);
+    y += u(21);
     child(
         window,
         combo_class,
         "",
         WINDOW_STYLE(CBS_DROPDOWNLIST as u32) | WS_TABSTOP,
-        18,
-        156,
-        340,
-        120,
+        pad,
+        y,
+        field_w,
+        u(160),
         ID_MODEL_COMBO,
     );
+    y += row_gap + u(4);
 
     child(
         window,
         button_class,
         "Вставлять текст автоматически (Ctrl+V)",
         WS_TABSTOP | WINDOW_STYLE(3),
-        18,
-        196,
-        360,
-        22,
+        pad,
+        y,
+        field_w,
+        u(24),
         ID_AUTOPASTE,
     );
+    y += u(30);
     child(
         window,
         button_class,
         "Локальный сервер 127.0.0.1:8791",
         WS_TABSTOP | WINDOW_STYLE(3),
-        18,
-        222,
-        360,
-        22,
+        pad,
+        y,
+        field_w,
+        u(24),
         ID_SERVER,
     );
 
-    child(window, font_class, "", Default::default(), 18, 254, 424, 18, ID_STATUS);
-
-    child(window, button_class, "Сохранить", WS_TABSTOP, 190, 282, 120, 30, ID_SAVE);
-    child(window, button_class, "Отмена", WS_TABSTOP, 320, 282, 100, 30, ID_CANCEL);
+    // Footer: status on the left, buttons on the right.
+    let button_y = u(CLIENT_HEIGHT) - pad - u(32);
+    child(
+        window,
+        static_class,
+        "",
+        Default::default(),
+        pad,
+        button_y - u(26),
+        field_w,
+        u(18),
+        ID_STATUS,
+    );
+    child(
+        window,
+        button_class,
+        "Отмена",
+        WS_TABSTOP,
+        u(CLIENT_WIDTH) - pad - u(110),
+        button_y,
+        u(110),
+        u(32),
+        ID_CANCEL,
+    );
+    child(
+        window,
+        button_class,
+        "Сохранить",
+        WS_TABSTOP | WINDOW_STYLE(1), // BS_DEFPUSHBUTTON
+        u(CLIENT_WIDTH) - pad - u(110) - u(12) - u(120),
+        button_y,
+        u(120),
+        u(32),
+        ID_SAVE,
+    );
 
     // Populate combos.
     combo_add(window, ID_MIC_COMBO, "По умолчанию (системный)");
@@ -264,11 +347,7 @@ fn build(window: HWND, app: &Arc<App>, hotkey: Hotkey, devices: Vec<String>) {
     set_check(window, ID_SERVER, server);
     let ready = if app.engine.is_ready() { "модель загружена" } else { "модель не загружена" };
     let server_state = if server { "сервер включён" } else { "сервер выключен" };
-    set_text(
-        window,
-        ID_STATUS,
-        &format!("Модель: {ready} · {server_state} · журнал: %LOCALAPPDATA%\\VoiceCapture"),
-    );
+    set_text(window, ID_STATUS, &format!("{ready} · {server_state}"));
 }
 
 unsafe extern "system" fn wnd_proc(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -373,6 +452,9 @@ pub fn open(app: Arc<App>) {
             hInstance: instance.into(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             lpszClassName: class_name,
+            // White background so the static labels blend with the window instead of
+            // showing the default dialog-grey band behind their text.
+            hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH((15 + 1) as *mut std::ffi::c_void),
             ..Default::default()
         };
         let _ = RegisterClassW(&wc);
@@ -404,8 +486,8 @@ pub fn open(app: Arc<App>) {
                     None,
                     0,
                     0,
-                    CLIENT_WIDTH + frame_w,
-                    CLIENT_HEIGHT + frame_h,
+                    (CLIENT_WIDTH as f32 * dpi_scale(window)).round() as i32 + frame_w,
+                    (CLIENT_HEIGHT as f32 * dpi_scale(window)).round() as i32 + frame_h,
                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
                 );
                 window

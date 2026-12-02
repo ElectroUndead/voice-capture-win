@@ -9,9 +9,26 @@ const DLLS: [&str; 3] = [
     "onnxruntime_providers_shared.dll",
 ];
 
+fn embed_icon() {
+    println!("cargo:rerun-if-changed=assets/icon.ico");
+    let mut resource = winresource::WindowsResource::new();
+    resource.set_icon("assets/icon.ico");
+    resource.set("FileDescription", "VoiceCapture — dictation for Windows");
+    resource.set("ProductName", "VoiceCapture");
+    resource.set("LegalCopyright", "© 2026 ElectroUndead");
+    resource.set("OriginalFilename", "voice-capture-win.exe");
+    if let Err(err) = resource.compile() {
+        panic!("cannot embed the application icon: {err}");
+    }
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=native/sherpa_shim.c");
     println!("cargo:rerun-if-changed={VENDOR}/include/sherpa-onnx/c-api/c-api.h");
+
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        embed_icon();
+    }
 
     let vendor = Path::new(VENDOR);
     let lib = vendor.join("lib");

@@ -4,9 +4,10 @@ use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreateSolidBrush, CreatePen, DeleteObject, EndPaint, FillRect,
-    GetTextExtentPoint32W, HDC, HGDIOBJ, InvalidateRect, PAINTSTRUCT, PS_SOLID, SelectObject,
-    SetBkMode, SetTextColor, TextOutW, FW_SEMIBOLD, TRANSPARENT,
+    BeginPaint, CreateFontW, CreateRoundRectRgn, CreateSolidBrush, CreatePen, DeleteObject,
+    Ellipse, EndPaint, GetTextExtentPoint32W, RoundRect, SetWindowRgn, HDC, HGDIOBJ,
+    InvalidateRect, PAINTSTRUCT, PS_SOLID, SelectObject, SetBkMode, SetTextColor, TextOutW,
+    FW_NORMAL, FW_SEMIBOLD, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -23,8 +24,20 @@ use crate::win::to_wide;
 
 pub const WM_OVERLAY_REFRESH: u32 = WM_APP + 20;
 const TIMER_BLINK: usize = 3;
-const WIDTH: i32 = 620;
-const HEIGHT: i32 = 116;
+const WIDTH: i32 = 600;
+const HEIGHT: i32 = 112;
+
+// Design units at 96 DPI; every offset is multiplied by the window scale.
+const PAD: i32 = 22;
+const RADIUS: i32 = 16;
+
+const CARD: COLORREF = COLORREF(0x001F1816); // #16181F
+const BORDER: COLORREF = COLORREF(0x00332A26); // #262A33
+const TEXT: COLORREF = COLORREF(0x00F2EEED); // #EDEEF2
+const MUTED: COLORREF = COLORREF(0x00AAA09A); // #9AA0AA
+const ACCENT_RED: COLORREF = COLORREF(0x007676FF); // #FF7676
+const ACCENT_TEAL: COLORREF = COLORREF(0x00C0E05E); // #5EE0C0
+const TRACK: COLORREF = COLORREF(0x00322F2B); // #2B2F32
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Phase {
@@ -104,9 +117,9 @@ fn ensure_fonts(hwnd: HWND) -> Fonts {
             )
         };
         *guard = Some(Fonts {
-            status: make(scale(13), FW_SEMIBOLD.0 as i32).into(),
-            body: make(scale(16), 400).into(),
-            small: make(scale(11), 400).into(),
+            status: make(scale(12), FW_SEMIBOLD.0 as i32).into(),
+            body: make(scale(15), FW_NORMAL.0 as i32).into(),
+            small: make(scale(11), FW_NORMAL.0 as i32).into(),
         });
     }
     guard.as_ref().map(|f| Fonts {
@@ -119,18 +132,12 @@ fn ensure_fonts(hwnd: HWND) -> Fonts {
 
 fn status_label(model: &Model) -> (String, COLORREF) {
     match model.phase {
-        Phase::Hidden => (String::new(), COLORREF(0x00E0E0E0)),
-        Phase::Recording => (
-            format!("СЛУШАЮ  ·  {:.1} с", model.elapsed),
-            COLORREF(0x00605AFF), // accent red (BGR)
-        ),
-        Phase::Processing => ("РАСПОЗНАЮ…".to_string(), COLORREF(0x0000C8FF)),
-        Phase::Done => ("ГОТОВО".to_string(), COLORREF(0x0078D75A)),
-        Phase::Error => ("ОШИБКА".to_string(), COLORREF(0x00576BFF)),
-        Phase::Download { percent } => (
-            format!("СКАЧИВАЮ МОДЕЛЬ  ·  {percent}%"),
-            COLORREF(0x0000C8FF),
-        ),
+        Phase::Hidden => (String::new(), MUTED),
+        Phase::Recording => (format!("Слушаю · {:.1} с", model.elapsed), ACCENT_RED),
+        Phase::Processing => ("Распознаю…".to_string(), ACCENT_TEAL),
+        Phase::Done => ("Готово".to_string(), ACCENT_TEAL),
+        Phase::Error => ("Ошибка".to_string(), ACCENT_RED),
+        Phase::Download { percent } => (format!("Скачиваю модель · {percent}%"), ACCENT_TEAL),
     }
 }
 
@@ -157,6 +164,57 @@ fn body_text(model: &Model) -> String {
     }
 }
 
+fn dpi_scale(hwnd: HWND) -> f32 {
+    (unsafe { GetDpiForWindow(hwnd) }.max(96) as f32) / 96.0
+}
+
+/// Size of the card in physical pixels for the window's DPI.
+fn card_size(hwnd: HWND) -> (i32, i32) {
+    let s = dpi_scale(hwnd);
+    (
+        (WIDTH as f32 * s).round() as i32,
+        (HEIGHT as f32 * s).round() as i32,
+    )
+}
+
+/// Fills a rounded rectangle, pen and brush in the same colour so the edge stays clean.
+unsafe fn rounded(hdc: HDC, rect: RECT, radius: i32, color: COLORREF) {
+    unsafe {
+        let brush = CreateSolidBrush(color);
+        let pen = CreatePen(PS_SOLID, 1, color);
+        let old_brush = SelectObject(hdc, brush);
+        let old_pen = SelectObject(hdc, pen);
+        let _ = RoundRect(hdc, rect.left, rect.top, rect.right, rect.bottom, radius, radius);
+        let _ = SelectObject(hdc, old_brush);
+        let _ = SelectObject(hdc, old_pen);
+        let _ = DeleteObject(brush);
+        let _ = DeleteObject(pen);
+    }
+}
+
+unsafe fn dot(hdc: HDC, x: i32, y: i32, size: i32, color: COLORREF) {
+    unsafe {
+        let brush = CreateSolidBrush(color);
+        let pen = CreatePen(PS_SOLID, 1, color);
+        let old_brush = SelectObject(hdc, brush);
+        let old_pen = SelectObject(hdc, pen);
+        let _ = Ellipse(hdc, x, y, x + size, y + size);
+        let _ = SelectObject(hdc, old_brush);
+        let _ = SelectObject(hdc, old_pen);
+        let _ = DeleteObject(brush);
+        let _ = DeleteObject(pen);
+    }
+}
+
+unsafe fn text_width(hdc: HDC, text: &str) -> i32 {
+    let wide = to_wide(text);
+    let mut size = windows::Win32::Foundation::SIZE::default();
+    unsafe {
+        let _ = GetTextExtentPoint32W(hdc, &wide[..wide.len() - 1], &mut size);
+    }
+    size.cx
+}
+
 unsafe fn paint(hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
     let hdc: HDC = unsafe { BeginPaint(hwnd, &mut ps) };
@@ -165,51 +223,74 @@ unsafe fn paint(hwnd: HWND) {
         Err(_) => Model::default(),
     };
     let fonts = ensure_fonts(hwnd);
+    let s = dpi_scale(hwnd);
+    let px = |value: i32| (value as f32 * s).round() as i32;
 
     let mut rect = RECT::default();
     let _ = unsafe { GetClientRect(hwnd, &mut rect) };
 
-    // Background card.
-    let bg = unsafe { CreateSolidBrush(COLORREF(0x001A1B1E)) };
+    // Card: a one-pixel border drawn as a slightly larger rounded rectangle.
     unsafe {
-        FillRect(hdc, &rect, bg);
-        let _ = DeleteObject(bg);
+        rounded(hdc, rect, px(RADIUS), BORDER);
+        rounded(
+            hdc,
+            RECT {
+                left: rect.left + 1,
+                top: rect.top + 1,
+                right: rect.right - 1,
+                bottom: rect.bottom - 1,
+            },
+            px(RADIUS - 1),
+            CARD,
+        );
     }
 
     let (label, accent) = status_label(&model_snapshot);
+    let pad = px(PAD);
+    let header_y = px(17);
     let blink_on = *blink().lock().unwrap();
 
     if !label.is_empty() {
-        // Status dot.
-        let dot = if model_snapshot.phase == Phase::Recording && !blink_on {
-            COLORREF(0x00404040)
-        } else {
-            accent
-        };
-        let dot_brush = unsafe { CreateSolidBrush(dot) };
-        let dot_pen = unsafe { CreatePen(PS_SOLID, 1, dot) };
-        let old_brush = unsafe { SelectObject(hdc, dot_brush) };
-        let old_pen = unsafe { SelectObject(hdc, dot_pen) };
+        let dot_size = px(8);
+        let dim = model_snapshot.phase == Phase::Recording && !blink_on;
         unsafe {
-            let _ = windows::Win32::Graphics::Gdi::Ellipse(hdc, 22, 24, 34, 36);
-            let _ = SelectObject(hdc, old_brush);
-            let _ = SelectObject(hdc, old_pen);
-            let _ = DeleteObject(dot_brush);
-            let _ = DeleteObject(dot_pen);
-        }
-
-        unsafe {
+            dot(
+                hdc,
+                pad,
+                header_y + px(5),
+                dot_size,
+                if dim { TRACK } else { accent },
+            );
             let _ = SelectObject(hdc, fonts.status);
             let _ = SetBkMode(hdc, TRANSPARENT);
             let _ = SetTextColor(hdc, accent);
         }
         let wide = to_wide(&label);
         unsafe {
-            let _ = TextOutW(hdc, 44, 22, &wide[..wide.len() - 1]);
+            let _ = TextOutW(hdc, pad + dot_size + px(10), header_y, &wide[..wide.len() - 1]);
+        }
+
+        // Right-aligned hint that only means something while recording.
+        if model_snapshot.phase == Phase::Recording {
+            let hint = "Esc — отмена";
+            unsafe {
+                let _ = SelectObject(hdc, fonts.small);
+                let _ = SetTextColor(hdc, MUTED);
+            }
+            let width = unsafe { text_width(hdc, hint) };
+            let wide = to_wide(hint);
+            unsafe {
+                let _ = TextOutW(
+                    hdc,
+                    rect.right - pad - width,
+                    header_y + px(2),
+                    &wide[..wide.len() - 1],
+                );
+            }
         }
     }
 
-    // Body text, clamped to two lines so the card never resizes.
+    // Body text, wrapped to two lines so the card never resizes.
     let body = body_text(&model_snapshot);
     if !body.is_empty() {
         unsafe {
@@ -217,13 +298,14 @@ unsafe fn paint(hwnd: HWND) {
             let _ = SetBkMode(hdc, TRANSPARENT);
             let _ = SetTextColor(
                 hdc,
-                match model_snapshot.phase {
-                    Phase::Error => COLORREF(0x00576BFF),
-                    _ => COLORREF(0x00F2F2F2),
+                if model_snapshot.phase == Phase::Error {
+                    ACCENT_RED
+                } else {
+                    TEXT
                 },
             );
         }
-        let max_width = WIDTH - 44 * 2;
+        let max_width = rect.right - pad * 2;
         let mut line = String::new();
         let mut lines: Vec<String> = Vec::new();
         for word in body.split_whitespace() {
@@ -232,13 +314,7 @@ unsafe fn paint(hwnd: HWND) {
             } else {
                 format!("{line} {word}")
             };
-            let wide = to_wide(&candidate);
-            let mut size = windows::Win32::Foundation::SIZE::default();
-            let fits = unsafe {
-                GetTextExtentPoint32W(hdc, &wide[..wide.len() - 1], &mut size).as_bool()
-                    && size.cx <= max_width
-            };
-            if fits {
+            if unsafe { text_width(hdc, &candidate) } <= max_width {
                 line = candidate;
             } else if line.is_empty() {
                 line = word.to_string();
@@ -253,53 +329,40 @@ unsafe fn paint(hwnd: HWND) {
         if lines.len() < 2 && !line.is_empty() {
             lines.push(line);
         }
-        let mut y = 44;
+        let truncated = body.split_whitespace().count() > 6 && lines.len() == 2;
+        let mut y = px(44);
         for (index, text) in lines.iter().enumerate() {
             let mut display = text.clone();
-            if index == 1 {
-                let wide = to_wide(&display);
-                let mut size = windows::Win32::Foundation::SIZE::default();
-                unsafe {
-                    let _ = GetTextExtentPoint32W(hdc, &wide[..wide.len() - 1], &mut size);
-                }
-                if size.cx > max_width && body.split_whitespace().count() > 6 {
-                    display.push('…');
-                }
+            if index == 1 && truncated && unsafe { text_width(hdc, &display) } > max_width {
+                display.push('…');
             }
             let wide = to_wide(&display);
             unsafe {
-                let _ = TextOutW(hdc, 24, y, &wide[..wide.len() - 1]);
+                let _ = TextOutW(hdc, pad, y, &wide[..wide.len() - 1]);
             }
-            y += 26;
+            y += px(23);
         }
     }
 
-    // Level meter while recording.
+    // Level meter while recording: a thin rounded line at the bottom edge.
     if model_snapshot.phase == Phase::Recording {
-        let width = (WIDTH - 48) as f32;
-        let filled = (width * model_snapshot.level.clamp(0.0, 1.0)) as i32;
-        let bar_bg = unsafe { CreateSolidBrush(COLORREF(0x00303034)) };
-        let mut track = RECT {
-            left: 24,
-            top: HEIGHT - 18,
-            right: WIDTH - 24,
-            bottom: HEIGHT - 12,
+        let track = RECT {
+            left: pad,
+            top: rect.bottom - px(15),
+            right: rect.right - pad,
+            bottom: rect.bottom - px(11),
         };
-        unsafe {
-            FillRect(hdc, &track, bar_bg);
-            let _ = DeleteObject(bar_bg);
-        }
-        if filled > 0 {
-            let bar = unsafe { CreateSolidBrush(COLORREF(0x00605AFF)) };
-            track.right = 24 + filled;
-            unsafe {
-                FillRect(hdc, &track, bar);
-                let _ = DeleteObject(bar);
-            }
+        unsafe { rounded(hdc, track, px(2), TRACK) };
+        let filled = (track.right - track.left) as f32 * model_snapshot.level.clamp(0.0, 1.0);
+        if filled > 1.0 {
+            let bar = RECT {
+                right: track.left + filled as i32,
+                ..track
+            };
+            unsafe { rounded(hdc, bar, px(2), ACCENT_RED) };
         }
     }
 
-    let _ = rect;
     let _ = unsafe { EndPaint(hwnd, &ps) };
 }
 
@@ -346,19 +409,23 @@ fn hwnd() -> Option<HWND> {
 }
 
 fn place(hwnd: HWND) {
+    let (width, height) = card_size(hwnd);
     let (screen_w, screen_h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
-    let x = (screen_w - WIDTH) / 2;
-    let y = screen_h - HEIGHT - 96;
+    let x = (screen_w - width) / 2;
+    let y = screen_h - height - 96;
     unsafe {
         let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
             hwnd,
             windows::Win32::UI::WindowsAndMessaging::HWND_TOPMOST,
             x,
             y,
-            WIDTH,
-            HEIGHT,
+            width,
+            height,
             windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
         );
+        // Clip the window itself so the layered card has real rounded corners.
+        let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, 34, 34);
+        let _ = SetWindowRgn(hwnd, region, true);
     }
 }
 
@@ -397,7 +464,7 @@ pub fn create() -> Result<(), String> {
         )
         .map_err(|e| format!("cannot create overlay window: {e}"))?;
 
-        let _ = SetLayeredWindowAttributes(created, COLORREF(0), 245, LWA_ALPHA);
+        let _ = SetLayeredWindowAttributes(created, COLORREF(0), 252, LWA_ALPHA);
         let _ = ShowWindow(created, SW_HIDE);
         let _ = SetTimer(
             created,

@@ -122,6 +122,12 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
     if !down && !up {
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     }
+    if allow_injected() {
+        crate::util::log_info(&format!(
+            "hook: vk={vk} down={down} injected={}",
+            flags.contains(LLKHF_INJECTED)
+        ));
+    }
 
     apply_modifier(state, vk, down);
 
@@ -205,6 +211,10 @@ pub fn spawn(initial: Hotkey) -> Result<std::sync::mpsc::Receiver<HookEvent>, St
         })
         .ok()
         .ok_or_else(|| "hook already running".to_string())?;
+    crate::util::log_info(&format!(
+        "keyboard hook ready, injected events accepted: {}",
+        allow_injected()
+    ));
 
     let (ready_tx, ready_rx) = channel::<Result<(), String>>();
     std::thread::Builder::new()
