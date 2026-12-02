@@ -3,14 +3,15 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, Ordering};
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetStockObject, DEFAULT_GUI_FONT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetDlgItem, GetWindowLongPtrW, WINDOW_STYLE,
     LoadCursorW, RegisterClassW, SendMessageW, SetWindowLongPtrW, SetWindowTextW, ShowWindow,
     BM_GETCHECK, BM_SETCHECK, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST,
-    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, IDC_ARROW, SW_SHOW,
+    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GetClientRect, GetWindowRect, GWLP_USERDATA,
+    IDC_ARROW, SW_SHOW, SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
     WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION,
     WS_CHILD, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
@@ -29,6 +30,9 @@ const ID_SERVER: i32 = 8;
 const ID_SAVE: i32 = 9;
 const ID_CANCEL: i32 = 10;
 const ID_STATUS: i32 = 11;
+
+const CLIENT_WIDTH: i32 = 460;
+const CLIENT_HEIGHT: i32 = 326;
 
 static SETTINGS_HWND: AtomicIsize = AtomicIsize::new(0);
 
@@ -230,10 +234,10 @@ fn build(window: HWND, app: &Arc<App>, hotkey: Hotkey, devices: Vec<String>) {
         ID_SERVER,
     );
 
-    child(window, font_class, "", Default::default(), 18, 252, 340, 18, ID_STATUS);
+    child(window, font_class, "", Default::default(), 18, 254, 424, 18, ID_STATUS);
 
-    child(window, button_class, "Сохранить", WS_TABSTOP, 190, 282, 120, 28, ID_SAVE);
-    child(window, button_class, "Отмена", WS_TABSTOP, 320, 282, 100, 28, ID_CANCEL);
+    child(window, button_class, "Сохранить", WS_TABSTOP, 190, 282, 120, 30, ID_SAVE);
+    child(window, button_class, "Отмена", WS_TABSTOP, 320, 282, 100, 30, ID_CANCEL);
 
     // Populate combos.
     combo_add(window, ID_MIC_COMBO, "По умолчанию (системный)");
@@ -386,7 +390,26 @@ pub fn open(app: Arc<App>) {
             windows::Win32::Foundation::HINSTANCE(instance.0),
             None,
         ) {
-            Ok(window) => window,
+            Ok(window) => {
+                // The frame eats a different amount of pixels at every DPI, so size the window
+                // from the client area the controls actually need.
+                let mut outer = RECT::default();
+                let mut client = RECT::default();
+                let _ = GetWindowRect(window, &mut outer);
+                let _ = GetClientRect(window, &mut client);
+                let frame_w = (outer.right - outer.left) - (client.right - client.left);
+                let frame_h = (outer.bottom - outer.top) - (client.bottom - client.top);
+                let _ = SetWindowPos(
+                    window,
+                    None,
+                    0,
+                    0,
+                    CLIENT_WIDTH + frame_w,
+                    CLIENT_HEIGHT + frame_h,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                window
+            }
             Err(err) => {
                 crate::util::log_error(&format!("cannot create settings window: {err}"));
                 return;
