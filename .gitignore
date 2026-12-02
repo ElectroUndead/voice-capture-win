@@ -1,0 +1,5 @@
+/target
+/vendor
+/model_dl
+*.log
+*.pdb
