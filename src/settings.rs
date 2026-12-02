@@ -11,9 +11,17 @@ pub struct Settings {
     /// Stable device id (name) of the preferred input; `None` = system default.
     #[serde(default)]
     pub microphone: Option<String>,
+    /// Run the local OpenAI-compatible ASR server.
+    #[serde(default = "default_true")]
+    pub server_enabled: bool,
+    #[serde(default = "default_port")]
+    pub server_port: u16,
     /// "v4" or "v3".
     #[serde(default = "default_model")]
     pub model: String,
+    /// Optional language hint for the HTTP API (dictation always auto-detects).
+    #[serde(default = "default_language")]
+    pub language: String,
     /// Paste the transcript into the focused window after recording.
     #[serde(default = "default_true")]
     pub auto_paste: bool,
@@ -89,8 +97,16 @@ fn default_true() -> bool {
     true
 }
 
+fn default_port() -> u16 {
+    8791
+}
+
 fn default_model() -> String {
     "v4".to_string()
+}
+
+fn default_language() -> String {
+    "auto".to_string()
 }
 
 fn default_threads() -> usize {
@@ -102,7 +118,10 @@ impl Default for Settings {
         Self {
             hotkey: Hotkey::default(),
             microphone: None,
+            server_enabled: true,
+            server_port: default_port(),
             model: default_model(),
+            language: default_language(),
             auto_paste: true,
             copy_to_clipboard: true,
             threads: default_threads(),

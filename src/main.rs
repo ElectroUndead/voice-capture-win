@@ -1,4 +1,4 @@
-//! VoiceCapture for Windows: hold-to-talk dictation with local speech recognition.
+//! VoiceCapture for Windows: hold-to-talk dictation with a local ASR server.
 #![windows_subsystem = "windows"]
 
 mod app;
@@ -6,6 +6,7 @@ mod audio;
 mod history;
 mod hotkey;
 mod overlay;
+mod server;
 mod settings;
 mod settings_ui;
 mod stt;
@@ -38,6 +39,10 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if let Some(index) = args.iter().position(|a| a == "--transcribe") {
         cli_transcribe(&args, index);
+        return;
+    }
+    if let Some(index) = args.iter().position(|a| a == "--serve") {
+        headless_server(&args, index);
         return;
     }
     if args.iter().any(|a| a == "--version") {
@@ -123,6 +128,43 @@ fn cli_transcribe(args: &[String], index: usize) {
             "elapsed_ms": started.elapsed().as_millis() as u64,
         })
     );
+}
+
+/// Runs only the HTTP API (no tray, no hotkey) — handy for CI and debugging.
+fn headless_server(args: &[String], index: usize) {
+    let settings = Settings::load();
+    let port = args
+        .get(index + 1)
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(settings.server_port);
+    let engine = Engine::new();
+    let root = util::models_root();
+    let files = stt::detect_model_for(&root, &settings.model)
+        .or_else(|| args.get(index + 2).map(|dir| model_files_for(Path::new(dir))))
+        .unwrap_or_else(|| model_files_for(&root.join(stt::V4_ID)));
+    if !files.is_complete() {
+        eprintln!("model files missing in {}", files.dir.display());
+        std::process::exit(1);
+    }
+    engine.set_files(Some(files));
+    if let Err(err) = engine.ensure_loaded(settings.threads.clamp(1, 4)) {
+        eprintln!("cannot load model: {err}");
+        std::process::exit(1);
+    }
+    let shared = Arc::new(std::sync::Mutex::new(settings));
+    match server::start(Arc::clone(&engine), shared, port) {
+        Ok(handle) => {
+            println!("serving on http://127.0.0.1:{port}/v1");
+            std::mem::forget(handle);
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(3600));
+            }
+        }
+        Err(err) => {
+            eprintln!("cannot start server: {err}");
+            std::process::exit(1);
+        }
+    }
 }
 
 fn download_model_cli() {
@@ -227,6 +269,11 @@ fn run_gui(open_settings: bool) {
         }
         tray::remove();
         overlay::destroy();
+        if let Ok(mut guard) = app.server.lock() {
+            if let Some(handle) = guard.take() {
+                handle.stop();
+            }
+        }
         hotkey::quit();
     }
 }

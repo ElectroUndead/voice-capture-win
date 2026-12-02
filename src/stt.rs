@@ -112,7 +112,7 @@ impl Recognizer {
         Ok(out)
     }
 
-    /// Full pipeline used by dictation.
+    /// Full pipeline used by dictation and the local server.
     pub fn transcribe(&self, samples: &[f32]) -> Result<String, String> {
         let raw = self.transcribe_raw(samples)?;
         Ok(clean_speech_text(&raw))
@@ -124,7 +124,7 @@ fn cstring(path: &Path) -> Result<CString, String> {
         .map_err(|_| format!("path contains a NUL byte: {}", path.display()))
 }
 
-/// Recognizer owned by the app, so only one copy of the
+/// Recognizer shared by dictation and the local server, so only one copy of the
 /// 240 MB model ever lives in RAM.
 pub struct Engine {
     recognizer: Mutex<Option<Recognizer>>,
@@ -143,6 +143,9 @@ impl Engine {
         })
     }
 
+    pub fn dictation_busy(&self) -> bool {
+        self.dictation_busy.load(std::sync::atomic::Ordering::SeqCst)
+    }
     pub fn is_ready(&self) -> bool {
         self.recognizer.lock().map(|r| r.is_some()).unwrap_or(false)
     }
@@ -187,6 +190,18 @@ impl Engine {
         recognizer.transcribe(samples)
     }
 
+    /// Waits while the user's own dictation is running (max 3 minutes).
+    pub fn wait_for_dictation(&self) -> Result<(), String> {
+        use std::sync::atomic::Ordering;
+        let deadline = Instant::now() + Duration::from_secs(180);
+        while self.dictation_busy.load(Ordering::SeqCst) {
+            if Instant::now() > deadline {
+                return Err("диктовка всё ещё идёт, попробуйте позже".to_string());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
