@@ -4,9 +4,9 @@ use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreateRoundRectRgn, EndPaint, GetTextExtentPoint32W, SetWindowRgn,
-    HDC, HGDIOBJ, InvalidateRect, PAINTSTRUCT, SelectObject, SetBkMode, SetTextColor, TextOutW,
-    FW_NORMAL, FW_SEMIBOLD, TRANSPARENT,
+    BeginPaint, CreateFontW, CreateRoundRectRgn, EndPaint, GetDC, GetTextExtentPoint32W,
+    ReleaseDC, SetWindowRgn, HDC, HGDIOBJ, InvalidateRect, PAINTSTRUCT, SelectObject, SetBkMode,
+    SetTextColor, TextOutW, FW_NORMAL, FW_SEMIBOLD, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -24,11 +24,20 @@ use crate::win::to_wide;
 pub const WM_OVERLAY_REFRESH: u32 = WM_APP + 20;
 const TIMER_BLINK: usize = 3;
 const WIDTH: i32 = 600;
-const HEIGHT: i32 = 112;
+/// Compact card: header, two lines of text and the level meter.
+const BASE_HEIGHT: i32 = 112;
+/// While dictating, the card grows with the live preview up to this height.
+const MAX_HEIGHT: i32 = 344;
 
 // Design units at 96 DPI; every offset is multiplied by the window scale.
 const PAD: i32 = 22;
 const RADIUS: i32 = 16;
+const BODY_TOP: i32 = 44;
+const LINE_H: i32 = 23;
+/// Space kept under the last line for the level meter.
+const BOTTOM_PAD: i32 = 22;
+/// Lines shown when the card is compact (processing, done, error).
+const COMPACT_LINES: usize = 2;
 
 const CARD: COLORREF = COLORREF(0x001F1816); // #16181F
 const BORDER: COLORREF = COLORREF(0x00332A26); // #262A33
@@ -167,13 +176,95 @@ fn dpi_scale(hwnd: HWND) -> f32 {
     (unsafe { GetDpiForWindow(hwnd) }.max(96) as f32) / 96.0
 }
 
+fn scaled(hwnd: HWND, value: i32) -> i32 {
+    (value as f32 * dpi_scale(hwnd)).round() as i32
+}
+
+/// Breaks the preview into lines that fit the card, one paragraph at a time.
+unsafe fn wrap(hdc: HDC, text: &str, max_width: i32) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for paragraph in text.split('\n') {
+        let mut line = String::new();
+        for word in paragraph.split_whitespace() {
+            if line.is_empty() {
+                line = word.to_string();
+                continue;
+            }
+            let candidate = format!("{line} {word}");
+            if unsafe { text_width(hdc, &candidate) } <= max_width {
+                line = candidate;
+            } else {
+                lines.push(std::mem::take(&mut line));
+                line = word.to_string();
+            }
+        }
+        if !line.is_empty() {
+            lines.push(line);
+        }
+    }
+    lines
+}
+
+/// Visible lines and card height for the current phase and text.
+///
+/// While dictating the card grows to fit the text up to `MAX_HEIGHT`; when the
+/// text is longer, only the tail is shown — the words being said right now are
+/// the ones that matter. Other phases stay compact.
+unsafe fn fit(hwnd: HWND, hdc: HDC, text: &str, phase: &Phase) -> (Vec<String>, i32) {
+    let max_width = scaled(hwnd, WIDTH) - scaled(hwnd, PAD) * 2;
+    let all = unsafe { wrap(hdc, text, max_width) };
+    let cap = if matches!(phase, Phase::Recording) {
+        let room = scaled(hwnd, MAX_HEIGHT) - scaled(hwnd, BODY_TOP) - scaled(hwnd, BOTTOM_PAD);
+        (room / scaled(hwnd, LINE_H)).max(1) as usize
+    } else {
+        COMPACT_LINES
+    };
+    let shown = all.len().min(cap);
+    let mut tail: Vec<String>;
+    if all.len() > shown {
+        if matches!(phase, Phase::Recording) {
+            // Live preview: keep the words being said right now.
+            tail = all[all.len() - shown..].to_vec();
+            if let Some(first) = tail.first_mut() {
+                *first = format!("… {first}");
+            }
+        } else {
+            // A finished result reads from its start.
+            tail = all[..shown].to_vec();
+            if let Some(last) = tail.last_mut() {
+                *last = format!("{last} …");
+            }
+        }
+    } else {
+        tail = all;
+    }
+    let height = (scaled(hwnd, BODY_TOP) + shown as i32 * scaled(hwnd, LINE_H)
+        + scaled(hwnd, BOTTOM_PAD))
+    .max(scaled(hwnd, BASE_HEIGHT));
+    (tail, height)
+}
+
 /// Size of the card in physical pixels for the window's DPI.
 fn card_size(hwnd: HWND) -> (i32, i32) {
-    let s = dpi_scale(hwnd);
-    (
-        (WIDTH as f32 * s).round() as i32,
-        (HEIGHT as f32 * s).round() as i32,
-    )
+    let width = scaled(hwnd, WIDTH);
+    let snapshot = match model().lock() {
+        Ok(m) => m.clone(),
+        Err(_) => Model::default(),
+    };
+    let body = body_text(&snapshot);
+    if body.trim().is_empty() {
+        return (width, scaled(hwnd, BASE_HEIGHT));
+    }
+    let fonts = ensure_fonts(hwnd);
+    let hdc = unsafe { GetDC(hwnd) };
+    let height = unsafe {
+        let previous = SelectObject(hdc, fonts.body);
+        let (_, height) = fit(hwnd, hdc, &body, &snapshot.phase);
+        SelectObject(hdc, previous);
+        ReleaseDC(hwnd, hdc);
+        height
+    };
+    (width, height)
 }
 
 /// Fills a rounded rectangle with a smooth, antialiased edge.
@@ -269,7 +360,7 @@ unsafe fn paint(hwnd: HWND) {
         }
     }
 
-    // Body text, wrapped to two lines so the card never resizes.
+    // Body text: the card has already been sized for these very lines.
     let body = body_text(&model_snapshot);
     if !body.is_empty() {
         unsafe {
@@ -284,42 +375,14 @@ unsafe fn paint(hwnd: HWND) {
                 },
             );
         }
-        let max_width = rect.right - pad * 2;
-        let mut line = String::new();
-        let mut lines: Vec<String> = Vec::new();
-        for word in body.split_whitespace() {
-            let candidate = if line.is_empty() {
-                word.to_string()
-            } else {
-                format!("{line} {word}")
-            };
-            if unsafe { text_width(hdc, &candidate) } <= max_width {
-                line = candidate;
-            } else if line.is_empty() {
-                line = word.to_string();
-            } else {
-                lines.push(std::mem::take(&mut line));
-                line = word.to_string();
-                if lines.len() == 2 {
-                    break;
-                }
-            }
-        }
-        if lines.len() < 2 && !line.is_empty() {
-            lines.push(line);
-        }
-        let truncated = body.split_whitespace().count() > 6 && lines.len() == 2;
-        let mut y = px(44);
-        for (index, text) in lines.iter().enumerate() {
-            let mut display = text.clone();
-            if index == 1 && truncated && unsafe { text_width(hdc, &display) } > max_width {
-                display.push('…');
-            }
-            let wide = to_wide(&display);
+        let (lines, _) = unsafe { fit(hwnd, hdc, &body, &model_snapshot.phase) };
+        let mut y = px(BODY_TOP);
+        for text in &lines {
+            let wide = to_wide(text);
             unsafe {
                 let _ = TextOutW(hdc, pad, y, &wide[..wide.len() - 1]);
             }
-            y += px(23);
+            y += px(LINE_H);
         }
     }
 
@@ -392,6 +455,15 @@ fn place(hwnd: HWND) {
     let (screen_w, screen_h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
     let x = (screen_w - width) / 2;
     let y = screen_h - height - 96;
+    let mut current = RECT::default();
+    let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut current) };
+    if current.left == x
+        && current.top == y
+        && current.right - current.left == width
+        && current.bottom - current.top == height
+    {
+        return;
+    }
     unsafe {
         let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
             hwnd,
@@ -435,7 +507,7 @@ pub fn create() -> Result<(), String> {
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             WIDTH,
-            HEIGHT,
+            BASE_HEIGHT,
             None,
             None,
             windows::Win32::Foundation::HINSTANCE(instance.0),
@@ -494,6 +566,7 @@ pub fn update(text: &str, level: f32, elapsed: f32) {
         guard.elapsed = elapsed;
     }
     if let Some(hwnd) = hwnd() {
+        place(hwnd);
         unsafe {
             let _ = PostMessageW(hwnd, WM_OVERLAY_REFRESH, WPARAM(0), LPARAM(0));
         }

@@ -218,10 +218,12 @@ fn run_gui(open_settings: bool) {
     // paints one overlay phase and leaves it up, so the card can be inspected
     // without dictating into the machine.
     if let Ok(phase) = std::env::var("VC_OVERLAY_DEMO") {
-        let sample = "Привет, это проверка скруглений и статуса в оверлее.";
+        let sample = std::env::var("VC_OVERLAY_DEMO_TEXT").unwrap_or_else(|_| {
+            "Привет, это проверка скруглений и статуса в оверлее.".to_string()
+        });
         match phase.as_str() {
             "processing" => overlay::show(overlay::Phase::Processing, "", 0.0, 0.0),
-            "done" => overlay::show(overlay::Phase::Done, sample, 0.0, 0.0),
+            "done" => overlay::show(overlay::Phase::Done, &sample, 0.0, 0.0),
             "error" => overlay::show(
                 overlay::Phase::Error,
                 "Не слышно речи. Попробуйте ближе к микрофону.",
@@ -229,7 +231,7 @@ fn run_gui(open_settings: bool) {
                 0.0,
             ),
             "download" => overlay::show(overlay::Phase::Download { percent: 47 }, "", 0.0, 0.0),
-            _ => overlay::show(overlay::Phase::Recording, sample, 0.62, 2.4),
+            _ => overlay::show(overlay::Phase::Recording, &sample, 0.62, 2.4),
         }
     }
     app::setup_hotkey(&app, settings.hotkey.clone());

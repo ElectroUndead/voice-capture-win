@@ -20,6 +20,8 @@ The same binary also serves an OpenAI-compatible speech-to-text endpoint on
   modifiers you were holding are actually released, then sends `Ctrl+V`.
 - **Overlay** that never takes focus (`WS_EX_NOACTIVATE` + click-through): status dot,
   live text preview while you speak, level meter, and the final text after recognition.
+  The card grows with the preview up to 344 logical px and then keeps the newest lines
+  with a leading `…`; after recognition it shrinks back to the compact two-line card.
   `Esc` cancels a recording.
 - **Silence gate**: recordings shorter than 1600 samples (100 ms), quieter than
   RMS 0.0002 / peak 0.0015, or shorter than 250 ms are rejected instead of sending junk
@@ -56,8 +58,11 @@ The settings window is painted by the app itself rather than built from stock co
 `src/settings_ui.rs` draws rounded cards, pill switches, flat buttons, its own rounded
 drop-down and a live status line, and picks a light or dark palette from
 `AppsUseLightTheme`, following theme changes while open. DWM rounds the frame and paints a
-dark title bar in dark mode. The overlay is a 600×112 card with a status dot, a level meter
-and a two-line live preview, in the same visual language.
+dark title bar in dark mode. The overlay is a 600 px card in the same visual language: it
+starts at 112 px with a status dot, a level meter and two lines of live text, grows line by
+line while you dictate up to 344 px, and shows the tail of longer text behind a leading `…`
+so the words you are saying now stay visible. Once recognition starts it returns to the
+compact size.
 
 Every curved shape — cards, fields, buttons, pill switches and their knobs, the status dot,
 the level meter and the drop-down palette — is drawn through GDI+ with
