@@ -14,13 +14,11 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWINDOWATTRIBUTE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    BACKGROUND_MODE, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
+    BACKGROUND_MODE, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
     CreateSolidBrush, DRAW_TEXT_FORMAT, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER,
-    ClientToScreen, DeleteDC, DeleteObject, Ellipse, EndPaint, BeginPaint, FillRect,
-    GetTextExtentPoint32W, HDC, InvalidateRect,
-    HFONT, HGDIOBJ, LineTo, MoveToEx, PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY, ScreenToClient,
-    SelectObject,
-    SetBkMode, SetTextColor,
+    ClientToScreen, DeleteDC, DeleteObject, EndPaint, BeginPaint, GetTextExtentPoint32W, HDC,
+    HFONT, HGDIOBJ, InvalidateRect, PAINTSTRUCT, SRCCOPY, ScreenToClient, SelectObject, SetBkMode,
+    SetTextColor,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
@@ -335,42 +333,19 @@ fn text_flags(left: bool) -> DRAW_TEXT_FORMAT {
 #[allow(unsafe_op_in_unsafe_fn)]
 impl Canvas {
     unsafe fn fill(&self, r: RECT, color: COLORREF) {
-        let brush = CreateSolidBrush(color);
-        FillRect(self.hdc, &r, brush);
-        let _ = DeleteObject(brush);
+        crate::gdiplus::fill_rect(self.hdc, r, color);
     }
 
     unsafe fn round(&self, r: RECT, radius: i32, fill: COLORREF, border: Option<COLORREF>) {
-        let brush = CreateSolidBrush(fill);
-        let pen = CreatePen(PS_SOLID, 1, border.unwrap_or(fill));
-        let old_brush = SelectObject(self.hdc, HGDIOBJ(brush.0));
-        let old_pen = SelectObject(self.hdc, HGDIOBJ(pen.0));
-        let _ = RoundRect(self.hdc, r.left, r.top, r.right, r.bottom, radius * 2, radius * 2);
-        SelectObject(self.hdc, old_brush);
-        SelectObject(self.hdc, old_pen);
-        let _ = DeleteObject(brush);
-        let _ = DeleteObject(pen);
+        crate::gdiplus::fill_round(self.hdc, r, radius, fill, border);
     }
 
     unsafe fn circle(&self, cx: i32, cy: i32, radius: i32, color: COLORREF) {
-        let brush = CreateSolidBrush(color);
-        let pen = CreatePen(PS_SOLID, 1, color);
-        let old_brush = SelectObject(self.hdc, HGDIOBJ(brush.0));
-        let old_pen = SelectObject(self.hdc, HGDIOBJ(pen.0));
-        let _ = Ellipse(self.hdc, cx - radius, cy - radius, cx + radius, cy + radius);
-        SelectObject(self.hdc, old_brush);
-        SelectObject(self.hdc, old_pen);
-        let _ = DeleteObject(brush);
-        let _ = DeleteObject(pen);
+        crate::gdiplus::fill_circle(self.hdc, cx, cy, radius, color);
     }
 
     unsafe fn line(&self, from: POINT, to: POINT, color: COLORREF, width: i32) {
-        let pen = CreatePen(PS_SOLID, width, color);
-        let old = SelectObject(self.hdc, HGDIOBJ(pen.0));
-        let _ = MoveToEx(self.hdc, from.x, from.y, None);
-        let _ = LineTo(self.hdc, to.x, to.y);
-        SelectObject(self.hdc, old);
-        let _ = DeleteObject(pen);
+        crate::gdiplus::draw_line(self.hdc, from, to, color, width);
     }
 
     unsafe fn text(
@@ -883,15 +858,9 @@ fn open_popup(window: HWND, which: u8) {
         let raw = Box::into_raw(boxed);
         SetWindowLongPtrW(list, GWLP_USERDATA, raw as isize);
         state.popup = list;
-        let region = windows::Win32::Graphics::Gdi::CreateRoundRectRgn(
-            0,
-            0,
-            width + 1,
-            height + 1,
-            (CARD_RADIUS * 2) as i32 * scale as i32,
-            (CARD_RADIUS * 2) as i32 * scale as i32,
-        );
-        let _ = windows::Win32::Graphics::Gdi::SetWindowRgn(list, region, true);
+        // DWM rounds the popup with a smooth, antialiased edge; a window region
+        // would clip the card with a visible 1-bit staircase.
+        apply_frame(list, system_dark());
         let _ = ShowWindow(list, SW_SHOWNOACTIVATE);
         SetCapture(list);
         let _ = InvalidateRect(list, None, false);

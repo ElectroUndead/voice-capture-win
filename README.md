@@ -59,6 +59,12 @@ drop-down and a live status line, and picks a light or dark palette from
 dark title bar in dark mode. The overlay is a 600×112 card with a status dot, a level meter
 and a two-line live preview, in the same visual language.
 
+Every curved shape — cards, fields, buttons, pill switches and their knobs, the status dot,
+the level meter and the drop-down palette — is drawn through GDI+ with
+`smoothing mode AntiAlias` and `pixel offset HighQuality` (`src/gdiplus.rs`), because plain
+GDI `RoundRect`/`Ellipse` leaves a 1-bit staircase on the edges. Text stays on GDI so
+ClearType keeps working.
+
 ## Requirements
 
 - Windows 10/11 x64.

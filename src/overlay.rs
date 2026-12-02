@@ -4,9 +4,8 @@ use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreateRoundRectRgn, CreateSolidBrush, CreatePen, DeleteObject,
-    Ellipse, EndPaint, GetTextExtentPoint32W, RoundRect, SetWindowRgn, HDC, HGDIOBJ,
-    InvalidateRect, PAINTSTRUCT, PS_SOLID, SelectObject, SetBkMode, SetTextColor, TextOutW,
+    BeginPaint, CreateFontW, CreateRoundRectRgn, EndPaint, GetTextExtentPoint32W, SetWindowRgn,
+    HDC, HGDIOBJ, InvalidateRect, PAINTSTRUCT, SelectObject, SetBkMode, SetTextColor, TextOutW,
     FW_NORMAL, FW_SEMIBOLD, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -177,33 +176,13 @@ fn card_size(hwnd: HWND) -> (i32, i32) {
     )
 }
 
-/// Fills a rounded rectangle, pen and brush in the same colour so the edge stays clean.
+/// Fills a rounded rectangle with a smooth, antialiased edge.
 unsafe fn rounded(hdc: HDC, rect: RECT, radius: i32, color: COLORREF) {
-    unsafe {
-        let brush = CreateSolidBrush(color);
-        let pen = CreatePen(PS_SOLID, 1, color);
-        let old_brush = SelectObject(hdc, brush);
-        let old_pen = SelectObject(hdc, pen);
-        let _ = RoundRect(hdc, rect.left, rect.top, rect.right, rect.bottom, radius, radius);
-        let _ = SelectObject(hdc, old_brush);
-        let _ = SelectObject(hdc, old_pen);
-        let _ = DeleteObject(brush);
-        let _ = DeleteObject(pen);
-    }
+    unsafe { crate::gdiplus::fill_round(hdc, rect, radius, color, None) };
 }
 
 unsafe fn dot(hdc: HDC, x: i32, y: i32, size: i32, color: COLORREF) {
-    unsafe {
-        let brush = CreateSolidBrush(color);
-        let pen = CreatePen(PS_SOLID, 1, color);
-        let old_brush = SelectObject(hdc, brush);
-        let old_pen = SelectObject(hdc, pen);
-        let _ = Ellipse(hdc, x, y, x + size, y + size);
-        let _ = SelectObject(hdc, old_brush);
-        let _ = SelectObject(hdc, old_pen);
-        let _ = DeleteObject(brush);
-        let _ = DeleteObject(pen);
-    }
+    unsafe { crate::gdiplus::fill_circle(hdc, x + size / 2, y + size / 2, size / 2, color) };
 }
 
 unsafe fn text_width(hdc: HDC, text: &str) -> i32 {
