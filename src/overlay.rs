@@ -5,8 +5,9 @@ use std::sync::{Mutex, OnceLock};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateRoundRectRgn, EndPaint, GetDC, GetTextExtentPoint32W,
-    ReleaseDC, SetWindowRgn, HDC, HGDIOBJ, InvalidateRect, PAINTSTRUCT, SelectObject, SetBkMode,
-    SetTextColor, TextOutW, FW_NORMAL, FW_SEMIBOLD, TRANSPARENT,
+    IntersectClipRect, ReleaseDC, RestoreDC, SaveDC, SetWindowRgn, HDC, HGDIOBJ, InvalidateRect,
+    PAINTSTRUCT, SelectObject, SetBkMode, SetTextColor, TextOutW, FW_NORMAL, FW_SEMIBOLD,
+    TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -377,6 +378,12 @@ unsafe fn paint(hwnd: HWND) {
         }
         let (lines, _) = unsafe { fit(hwnd, hdc, &body, &model_snapshot.phase) };
         let mut y = px(BODY_TOP);
+        // Hard clipping at the card padding: a stray wide glyph can never paint
+        // outside the rounded card, whatever the measurement said.
+        let saved = unsafe { SaveDC(hdc) };
+        let _ = unsafe {
+            IntersectClipRect(hdc, pad, px(BODY_TOP) - px(2), rect.right - pad, rect.bottom)
+        };
         for text in &lines {
             let wide = to_wide(text);
             unsafe {
@@ -384,6 +391,7 @@ unsafe fn paint(hwnd: HWND) {
             }
             y += px(LINE_H);
         }
+        let _ = unsafe { RestoreDC(hdc, saved) };
     }
 
     // Level meter while recording: a thin rounded line at the bottom edge.
@@ -573,8 +581,20 @@ pub fn update(text: &str, level: f32, elapsed: f32) {
     }
 }
 
+/// True while a card is on screen, whatever its phase.
+pub fn is_card_visible() -> bool {
+    !matches!(model().lock().unwrap().phase, Phase::Hidden)
+}
+
 pub fn hide() {
-    model().lock().unwrap().phase = Phase::Hidden;
+    {
+        let mut guard = model().lock().unwrap();
+        guard.phase = Phase::Hidden;
+        // Drop the old text so a dismissed card can never come back on screen.
+        guard.text.clear();
+        guard.level = 0.0;
+        guard.elapsed = 0.0;
+    }
     if let Some(hwnd) = hwnd() {
         unsafe {
             if IsWindowVisible(hwnd).as_bool() {

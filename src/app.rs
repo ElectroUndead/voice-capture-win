@@ -369,6 +369,18 @@ impl App {
         self.update_tip();
     }
 
+    /// Hides a finished card on Escape without touching the tray or history.
+    pub fn dismiss_overlay(&self) {
+        if self.state() != STATE_IDLE {
+            return;
+        }
+        if let Ok(mut guard) = self.preview.lock() {
+            guard.clear();
+        }
+        overlay::hide();
+        log_info("overlay dismissed with Escape");
+    }
+
     /// Applies the model choice from settings to the engine.
     pub fn apply_model(self: &Arc<Self>) {
         let (model, threads) = {
@@ -529,6 +541,7 @@ impl App {
                 Some(HookEvent::Pressed) => self.start_dictation(),
                 Some(HookEvent::Released) => self.stop_dictation(),
                 Some(HookEvent::Cancelled) => self.cancel_dictation(),
+                Some(HookEvent::Dismiss) => self.dismiss_overlay(),
                 Some(HookEvent::Captured(hotkey)) => {
                     crate::settings_ui::on_captured(self, hotkey)
                 }

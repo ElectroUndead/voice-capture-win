@@ -23,6 +23,8 @@ pub enum HookEvent {
     Pressed,
     Released,
     Cancelled,
+    /// Escape pressed outside a recording: hide the card if one is showing.
+    Dismiss,
     /// Hotkey capture finished (settings dialog).
     Captured(Hotkey),
     /// Modifier set changed while capturing, so the dialog can show progress.
@@ -164,6 +166,14 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
         if down {
             let _ = state.tx.send(HookEvent::Cancelled);
         }
+        return LRESULT(1);
+    }
+
+    // A finished or failed card can be dismissed with Escape too; with no card
+    // on screen the key passes through untouched, so Escape keeps closing
+    // dialogs in other applications.
+    if vk == VK_ESCAPE.0 as u32 && down && crate::overlay::is_card_visible() {
+        let _ = state.tx.send(HookEvent::Dismiss);
         return LRESULT(1);
     }
 
