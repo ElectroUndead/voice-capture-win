@@ -66,25 +66,27 @@ def draw_glyph(draw, scale, accent, zoom=1.0, pivot=(310.0, 232.0), bars=True):
 
 
 def render_badge(size, accent, badge=True, record_dot=False, zoom=1.0):
-    # Below 48 px the badge border eats more pixels than it is worth, so the glyph
-    # stands alone there (Windows taskbar and Alt+Tab show it at 16-32 px).
-    badge = badge and size >= 48
+    # The dark tile stays at every size: a white microphone alone disappears on a light
+    # taskbar, while a tile reads on both light and dark shells. At 16-32 px the inset
+    # shrinks so the tile fills the slot instead of looking like a postage stamp.
     work = size * SS
     s = work / BASE
     img = Image.new("RGBA", (work, work), (0, 0, 0, 0))
 
     if badge:
+        inset = (16 if size >= 48 else 3) * s
+        radius = (104 if size >= 48 else 66) * s
         grad = vertical_gradient(work, BADGE_TOP, BADGE_BOTTOM).convert("RGBA")
         mask = Image.new("L", (work, work), 0)
         ImageDraw.Draw(mask).rounded_rectangle(
-            [16 * s, 16 * s, 496 * s, 496 * s], radius=104 * s, fill=255
+            [inset, inset, work - inset, work - inset], radius=radius, fill=255
         )
         img.paste(grad, (0, 0), mask)
 
     draw = ImageDraw.Draw(img)
     # Below 20 px the level bars cost more legibility than they add.
     tiny = size <= 20
-    fill_zoom = zoom * (1.35 if not badge else 1.0)
+    fill_zoom = zoom * (1.35 if not badge else 1.0) * (1.06 if size <= 24 else 1.0)
     draw_glyph(draw, s, accent, zoom=fill_zoom, bars=not tiny)
 
     if record_dot:
@@ -110,11 +112,11 @@ def save_ico(path, accent, badge=True, record_dot=False, zoom=1.0):
 def main():
     os.makedirs(ASSETS, exist_ok=True)
     save_ico(os.path.join(ASSETS, "icon.ico"), TEAL)
-    save_ico(os.path.join(ASSETS, "tray-idle.ico"), TEAL, badge=False, zoom=1.28)
+    save_ico(os.path.join(ASSETS, "tray-idle.ico"), TEAL, zoom=1.15)
     save_ico(
         os.path.join(ASSETS, "tray-recording.ico"),
         RED,
-        badge=False,
+        badge=True,
         record_dot=True,
         zoom=1.28,
     )

@@ -1,56 +1,904 @@
-//! Settings window: hotkey capture, microphone, model, toggles.
+//! Settings window: a custom-drawn, Windows 11 style dialog.
+//!
+//! Stock Win32 controls look like Windows 95 no matter which theme is selected, so this
+//! window paints itself: rounded cards, pill switches, flat buttons and its own rounded
+//! drop-down. Only the frame is left to the system — DWM rounds it and paints a dark
+//! title bar when the user runs a dark theme.
 
+#![allow(unsafe_op_in_unsafe_fn)]
+
+use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, Ordering};
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{GetStockObject, DEFAULT_GUI_FONT};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWINDOWATTRIBUTE, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Gdi::{
+    BACKGROUND_MODE, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
+    CreateSolidBrush, DRAW_TEXT_FORMAT, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER,
+    ClientToScreen, DeleteDC, DeleteObject, Ellipse, EndPaint, BeginPaint, FillRect,
+    GetTextExtentPoint32W, HDC, InvalidateRect,
+    HFONT, HGDIOBJ, LineTo, MoveToEx, PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY, ScreenToClient,
+    SelectObject,
+    SetBkMode, SetTextColor,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetDlgItem, GetWindowLongPtrW,
-    LoadCursorW, RegisterClassW, SendMessageW, SetWindowLongPtrW, SetWindowTextW, ShowWindow,
-    WINDOW_STYLE,
-    BM_GETCHECK, BM_SETCHECK, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST,
-    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GetClientRect, GetWindowRect, GWLP_USERDATA,
-    IDC_ARROW, SW_SHOW, SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
-    WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION,
-    WS_CHILD, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, CW_USEDEFAULT, DefWindowProcW,
+    DestroyWindow, GWLP_USERDATA, GetClientRect, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW,
+    GetWindowRect, IDC_ARROW, IDC_HAND, LoadCursorW, MA_NOACTIVATE, RegisterClassW,
+    SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, SW_SHOWNOACTIVATE,
+    SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    SetTimer, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SETTINGCHANGE,
+    WM_TIMER, WNDCLASSW, KillTimer,
+    WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPED, WS_POPUP,
+    WS_SYSMENU,
 };
 
 use crate::app::App;
 use crate::hotkey;
 use crate::settings::Hotkey;
-use crate::win::to_wide;
 
-const ID_HOTKEY_LABEL: i32 = 1;
-const ID_HOTKEY_BUTTON: i32 = 2;
-const ID_MIC_COMBO: i32 = 4;
-const ID_MODEL_COMBO: i32 = 6;
-const ID_AUTOPASTE: i32 = 7;
-const ID_SERVER: i32 = 8;
-const ID_SAVE: i32 = 9;
-const ID_CANCEL: i32 = 10;
-const ID_STATUS: i32 = 11;
-
-const CLIENT_WIDTH: i32 = 480;
-const CLIENT_HEIGHT: i32 = 384;
-
-/// One font for the whole window, created in `build` and applied to every control.
-static UI_FONT: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
-
-fn dpi_scale(window: HWND) -> f32 {
-    (unsafe { GetDpiForWindow(window) }.max(96) as f32) / 96.0
+// Hit targets. The drop-down list is a separate window and never appears here.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hit {
+    Edit,
+    Auto,
+    Mic,
+    Model,
+    Server,
+    Save,
+    Cancel,
 }
 
-static SETTINGS_HWND: AtomicIsize = AtomicIsize::new(0);
+struct Fonts {
+    body: HFONT,
+    body_semi: HFONT,
+    small: HFONT,
+    small_semi: HFONT,
+}
 
 struct Ui {
     app: Arc<App>,
     hotkey: Hotkey,
     capturing: bool,
     devices: Vec<String>,
+    mic_index: usize,
+    model_index: usize,
+    auto_paste: bool,
+    server: bool,
+    status: String,
+    status_hint: bool,
+    hover: Option<Hit>,
+    pressed: Option<Hit>,
+    popup: HWND,
+    dark: bool,
+    scale: f32,
+    fonts: Fonts,
 }
+
+static SETTINGS_HWND: AtomicIsize = AtomicIsize::new(0);
+
+// ---------------------------------------------------------------- design units
+
+const DESIGN_W: i32 = 520;
+const DESIGN_H: i32 = 568;
+const PAD: i32 = 24;
+const CARD_PAD: i32 = 18;
+const ROW_H: i32 = 36;
+const ROW_GAP: i32 = 8;
+const CARD_RADIUS: i32 = 12;
+const STATUS_TIMER: usize = 1;
+const FIELD_RADIUS: i32 = 8;
+
+fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
+    COLORREF(r as u32 | ((g as u32) << 8) | ((b as u32) << 16))
+}
+
+const WHITE: COLORREF = COLORREF(0x00ff_ffff);
+
+struct Palette {
+    bg: COLORREF,
+    card: COLORREF,
+    border: COLORREF,
+    text: COLORREF,
+    muted: COLORREF,
+    field: COLORREF,
+    field_border: COLORREF,
+    accent: COLORREF,
+    on_accent: COLORREF,
+    hover: COLORREF,
+    tint: COLORREF,
+    switch_off: COLORREF,
+}
+
+fn palette(dark: bool) -> Palette {
+    if dark {
+        Palette {
+            bg: rgb(0x20, 0x20, 0x20),
+            card: rgb(0x2b, 0x2b, 0x2b),
+            border: rgb(0x3a, 0x3a, 0x3a),
+            text: rgb(0xf2, 0xf2, 0xf2),
+            muted: rgb(0x9c, 0x9c, 0x9c),
+            field: rgb(0x32, 0x32, 0x32),
+            field_border: rgb(0x4a, 0x4a, 0x4a),
+            accent: rgb(0x5e, 0xe0, 0xc0),
+            on_accent: rgb(0x08, 0x1c, 0x17),
+            hover: rgb(0x35, 0x35, 0x35),
+            tint: rgb(0x1f, 0x3d, 0x36),
+            switch_off: rgb(0x5a, 0x5a, 0x5a),
+        }
+    } else {
+        Palette {
+            bg: rgb(0xf3, 0xf3, 0xf3),
+            card: rgb(0xff, 0xff, 0xff),
+            border: rgb(0xe4, 0xe4, 0xe4),
+            text: rgb(0x1a, 0x1a, 0x1a),
+            muted: rgb(0x6a, 0x6a, 0x6a),
+            field: rgb(0xfb, 0xfb, 0xfb),
+            field_border: rgb(0xd6, 0xd6, 0xd6),
+            accent: rgb(0x10, 0x83, 0x6d),
+            on_accent: WHITE,
+            hover: rgb(0xf0, 0xf0, 0xf0),
+            tint: rgb(0xe7, 0xf4, 0xf0),
+            switch_off: rgb(0xae, 0xae, 0xae),
+        }
+    }
+}
+
+fn dpi_scale(window: HWND) -> f32 {
+    (unsafe { GetDpiForWindow(window) }.max(96) as f32) / 96.0
+}
+
+fn system_dark() -> bool {
+    let mut value: u32 = 1;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            windows::core::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            windows::core::w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut value as *mut u32 as *mut c_void),
+            Some(&mut size),
+        )
+    };
+    status.0 == 0 && value == 0
+}
+
+// ---------------------------------------------------------------- geometry
+
+struct Layout {
+    head1: RECT,
+    card1: RECT,
+    chip: RECT,
+    edit: RECT,
+    auto_row: RECT,
+    auto_toggle: RECT,
+    head2: RECT,
+    card2: RECT,
+    mic_row: RECT,
+    mic_field: RECT,
+    model_row: RECT,
+    model_field: RECT,
+    head3: RECT,
+    card3: RECT,
+    server_row: RECT,
+    server_toggle: RECT,
+    server_hint: RECT,
+    status: RECT,
+    save: RECT,
+    cancel: RECT,
+}
+
+fn rect(x: i32, y: i32, w: i32, h: i32) -> RECT {
+    RECT { left: x, top: y, right: x + w, bottom: y + h }
+}
+
+fn layout(window: &Ui) -> Layout {
+    let s = window.scale;
+    let u = |v: i32| (v as f32 * s).round() as i32;
+    let pad = u(PAD);
+    let card_w = u(DESIGN_W - PAD * 2);
+    let row_h = u(ROW_H);
+    let card_h = u(CARD_PAD * 2) + row_h * 2 + u(ROW_GAP);
+    let mut y = u(20);
+
+    let head1 = rect(pad, y, card_w, u(16));
+    y += u(24);
+    let card1 = rect(pad, y, card_w, card_h);
+    let r1 = y + u(CARD_PAD) + (row_h - u(32)) / 2;
+    let chip = rect(pad + card_w - u(CARD_PAD) - u(160), r1, u(160), u(32));
+    let edit = rect(chip.left - u(10) - u(104), r1, u(104), u(32));
+    let r2 = y + u(CARD_PAD) + row_h + u(ROW_GAP);
+    let auto_row = rect(pad, r2, card_w, row_h);
+    let auto_toggle =
+        rect(pad + card_w - u(CARD_PAD) - u(46), r2 + (row_h - u(26)) / 2, u(46), u(26));
+    y = card1.bottom + u(22);
+
+    let head2 = rect(pad, y, card_w, u(16));
+    y += u(24);
+    let card2 = rect(pad, y, card_w, card_h);
+    let m1 = y + u(CARD_PAD);
+    let mic_row = rect(pad, m1, card_w, row_h);
+    let mic_field = rect(pad + card_w - u(CARD_PAD) - u(250), m1 + (row_h - u(32)) / 2, u(250), u(32));
+    let m2 = m1 + row_h + u(ROW_GAP);
+    let model_row = rect(pad, m2, card_w, row_h);
+    let model_field =
+        rect(pad + card_w - u(CARD_PAD) - u(250), m2 + (row_h - u(32)) / 2, u(250), u(32));
+    y = card2.bottom + u(22);
+
+    let head3 = rect(pad, y, card_w, u(16));
+    y += u(24);
+    let card3 = rect(pad, y, card_w, u(CARD_PAD * 2) + row_h + u(20));
+    let s1 = y + u(CARD_PAD);
+    let server_row = rect(pad, s1, card_w, row_h);
+    let server_toggle =
+        rect(pad + card_w - u(CARD_PAD) - u(46), s1 + (row_h - u(26)) / 2, u(46), u(26));
+    let server_hint = rect(pad + u(CARD_PAD), s1 + row_h, card_w - u(CARD_PAD * 2), u(18));
+    y = card3.bottom + u(20);
+
+    // The status gets its own full-width row: "модель загружена · сервер включён" does not
+    // fit beside the buttons at any DPI.
+    let status = rect(pad, y, card_w, u(18));
+    y += u(18) + u(14);
+    let save = rect(pad + card_w - u(128), y, u(128), u(36));
+    let cancel = rect(save.left - u(10) - u(104), y, u(104), u(36));
+
+    Layout {
+        head1,
+        card1,
+        chip,
+        edit,
+        auto_row,
+        auto_toggle,
+        head2,
+        card2,
+        mic_row,
+        mic_field,
+        model_row,
+        model_field,
+        head3,
+        card3,
+        server_row,
+        server_toggle,
+        server_hint,
+        status,
+        save,
+        cancel,
+    }
+}
+
+fn inside(r: &RECT, p: POINT) -> bool {
+    p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
+}
+
+// ---------------------------------------------------------------- drawing kit
+
+fn make_font(scale: f32, px: i32, weight: i32) -> HFONT {
+    unsafe {
+        CreateFontW(
+            -(px as f32 * scale).round() as i32,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            5,
+            0,
+            windows::core::w!("Segoe UI Variable Text"),
+        )
+    }
+}
+
+fn fonts(scale: f32) -> Fonts {
+    Fonts {
+        body: make_font(scale, 14, 400),
+        body_semi: make_font(scale, 14, 600),
+        small: make_font(scale, 12, 400),
+        small_semi: make_font(scale, 11, 600),
+    }
+}
+
+impl Fonts {
+    fn drop_all(&self) {
+        unsafe {
+            for face in [self.body, self.body_semi, self.small, self.small_semi] {
+                let _ = DeleteObject(face);
+            }
+        }
+    }
+}
+
+struct Canvas {
+    hdc: HDC,
+}
+
+fn text_flags(left: bool) -> DRAW_TEXT_FORMAT {
+    // DT_NOPREFIX (0x2000) keeps ampersands literal; DT_CENTER is 0x0001.
+    let align = if left { DT_LEFT } else { DRAW_TEXT_FORMAT(0x0001) };
+    align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DRAW_TEXT_FORMAT(0x2000)
+}
+
+#[allow(unsafe_op_in_unsafe_fn)]
+impl Canvas {
+    unsafe fn fill(&self, r: RECT, color: COLORREF) {
+        let brush = CreateSolidBrush(color);
+        FillRect(self.hdc, &r, brush);
+        let _ = DeleteObject(brush);
+    }
+
+    unsafe fn round(&self, r: RECT, radius: i32, fill: COLORREF, border: Option<COLORREF>) {
+        let brush = CreateSolidBrush(fill);
+        let pen = CreatePen(PS_SOLID, 1, border.unwrap_or(fill));
+        let old_brush = SelectObject(self.hdc, HGDIOBJ(brush.0));
+        let old_pen = SelectObject(self.hdc, HGDIOBJ(pen.0));
+        let _ = RoundRect(self.hdc, r.left, r.top, r.right, r.bottom, radius * 2, radius * 2);
+        SelectObject(self.hdc, old_brush);
+        SelectObject(self.hdc, old_pen);
+        let _ = DeleteObject(brush);
+        let _ = DeleteObject(pen);
+    }
+
+    unsafe fn circle(&self, cx: i32, cy: i32, radius: i32, color: COLORREF) {
+        let brush = CreateSolidBrush(color);
+        let pen = CreatePen(PS_SOLID, 1, color);
+        let old_brush = SelectObject(self.hdc, HGDIOBJ(brush.0));
+        let old_pen = SelectObject(self.hdc, HGDIOBJ(pen.0));
+        let _ = Ellipse(self.hdc, cx - radius, cy - radius, cx + radius, cy + radius);
+        SelectObject(self.hdc, old_brush);
+        SelectObject(self.hdc, old_pen);
+        let _ = DeleteObject(brush);
+        let _ = DeleteObject(pen);
+    }
+
+    unsafe fn line(&self, from: POINT, to: POINT, color: COLORREF, width: i32) {
+        let pen = CreatePen(PS_SOLID, width, color);
+        let old = SelectObject(self.hdc, HGDIOBJ(pen.0));
+        let _ = MoveToEx(self.hdc, from.x, from.y, None);
+        let _ = LineTo(self.hdc, to.x, to.y);
+        SelectObject(self.hdc, old);
+        let _ = DeleteObject(pen);
+    }
+
+    unsafe fn text(
+        &self,
+        content: &str,
+        area: RECT,
+        face: HFONT,
+        color: COLORREF,
+        left: bool,
+    ) {
+        let mut wide: Vec<u16> = content.encode_utf16().collect();
+        let old = SelectObject(self.hdc, HGDIOBJ(face.0));
+        SetBkMode(self.hdc, BACKGROUND_MODE(1)); // TRANSPARENT
+        SetTextColor(self.hdc, color);
+        let mut target = area;
+        let _ = windows::Win32::Graphics::Gdi::DrawTextW(
+            self.hdc,
+            &mut wide,
+            &mut target,
+            text_flags(left),
+        );
+        SelectObject(self.hdc, old);
+    }
+
+    #[allow(dead_code)]
+    unsafe fn text_width(&self, content: &str, face: HFONT) -> i32 {
+        let wide: Vec<u16> = content.encode_utf16().collect();
+        let old = SelectObject(self.hdc, HGDIOBJ(face.0));
+        let mut size = windows::Win32::Foundation::SIZE::default();
+        let _ = GetTextExtentPoint32W(self.hdc, &wide, &mut size);
+        SelectObject(self.hdc, old);
+        size.cx
+    }
+}
+
+fn toggle(canvas: &Canvas, r: RECT, on: bool, colors: &Palette) {
+    unsafe {
+        let height = r.bottom - r.top;
+        let radius = height / 2;
+        canvas.round(r, radius, if on { colors.accent } else { colors.switch_off }, None);
+        let knob = radius - 3;
+        let cy = (r.top + r.bottom) / 2;
+        let cx = if on { r.right - radius } else { r.left + radius };
+        canvas.circle(cx, cy, knob, WHITE);
+    }
+}
+
+fn chevron(canvas: &Canvas, r: RECT, color: COLORREF) {
+    unsafe {
+        let x = r.right - 16;
+        let y = (r.top + r.bottom) / 2;
+        canvas.line(POINT { x: x - 5, y: y - 2 }, POINT { x, y: y + 3 }, color, 2);
+        canvas.line(POINT { x, y: y + 3 }, POINT { x: x + 5, y: y - 2 }, color, 2);
+    }
+}
+
+fn check_mark(canvas: &Canvas, r: RECT, color: COLORREF) {
+    unsafe {
+        let cx = r.left + 18;
+        let cy = (r.top + r.bottom) / 2;
+        canvas.line(POINT { x: cx - 5, y: cy }, POINT { x: cx - 1, y: cy + 4 }, color, 2);
+        canvas.line(POINT { x: cx - 1, y: cy + 4 }, POINT { x: cx + 5, y: cy - 4 }, color, 2);
+    }
+}
+
+// ---------------------------------------------------------------- painting
+
+fn paint(window: HWND) {
+    let Some(state) = ui(window) else { return };
+    let colors = palette(state.dark);
+    let l = layout(state);
+    let faces = &state.fonts;
+    unsafe {
+        let mut ps = PAINTSTRUCT::default();
+        let hdc = BeginPaint(window, &mut ps);
+        if hdc.is_invalid() {
+            return;
+        }
+        let mut client = RECT::default();
+        let _ = GetClientRect(window, &mut client);
+
+        // Everything is painted off-screen and blitted once, so nothing flickers.
+        let mem = CreateCompatibleDC(hdc);
+        let bitmap = CreateCompatibleBitmap(hdc, client.right, client.bottom);
+        let old = SelectObject(mem, HGDIOBJ(bitmap.0));
+        let canvas = Canvas { hdc: mem };
+
+        canvas.fill(client, colors.bg);
+        for (heading, area) in [
+            ("ДИКТОВКА", l.head1),
+            ("РАСПОЗНАВАНИЕ", l.head2),
+            ("ЛОКАЛЬНЫЙ СЕРВЕР", l.head3),
+        ] {
+            canvas.text(heading, area, faces.small_semi, colors.muted, true);
+        }
+        for card in [l.card1, l.card2, l.card3] {
+            canvas.round(card, CARD_RADIUS, colors.card, Some(colors.border));
+        }
+
+        // Hotkey row: label, value chip, "Изменить".
+        let hotkey_label = RECT {
+            left: l.card1.left + CARD_PAD,
+            right: l.chip.left - 12,
+            ..l.edit
+        };
+        canvas.text("Клавиша записи", hotkey_label, faces.body, colors.text, true);
+
+        let capturing = state.capturing;
+        canvas.round(
+            l.chip,
+            FIELD_RADIUS,
+            if capturing { colors.tint } else { colors.field },
+            Some(if capturing { colors.accent } else { colors.field_border }),
+        );
+        let chip_text = if capturing {
+            "Нажмите…".to_string()
+        } else {
+            state.hotkey.describe()
+        };
+        canvas.text(
+            &chip_text,
+            l.chip,
+            faces.body_semi,
+            if capturing { colors.accent } else { colors.text },
+            false,
+        );
+        canvas.round(
+            l.edit,
+            FIELD_RADIUS,
+            if state.hover == Some(Hit::Edit) { colors.hover } else { colors.card },
+            Some(colors.field_border),
+        );
+        canvas.text("Изменить", l.edit, faces.body, colors.text, false);
+
+        // Auto-paste row.
+        if state.hover == Some(Hit::Auto) {
+            canvas.round(
+                RECT { right: l.auto_toggle.right + 12, ..l.auto_row },
+                FIELD_RADIUS,
+                colors.hover,
+                None,
+            );
+        }
+        let auto_label = RECT { left: l.card1.left + CARD_PAD, right: l.auto_toggle.left - 12, ..l.auto_row };
+        canvas.text(
+            "Вставлять текст автоматически в активное окно",
+            auto_label,
+            faces.body,
+            colors.text,
+            true,
+        );
+        toggle(&canvas, l.auto_toggle, state.auto_paste, &colors);
+
+        // Microphone and model.
+        let mic_label = RECT { left: l.card2.left + CARD_PAD, right: l.mic_field.left - 12, ..l.mic_row };
+        canvas.text("Микрофон", mic_label, faces.body, colors.text, true);
+        let mic_value = state
+            .devices
+            .get(state.mic_index.wrapping_sub(1))
+            .map(String::as_str)
+            .unwrap_or("По умолчанию (системный)");
+        field(&canvas, l.mic_field, mic_value, state.hover == Some(Hit::Mic), &colors, faces);
+
+        let model_label =
+            RECT { left: l.card2.left + CARD_PAD, right: l.model_field.left - 12, ..l.model_row };
+        canvas.text("Модель распознавания", model_label, faces.body, colors.text, true);
+        let model_value = if state.model_index == 1 {
+            "GigaAM v3 (русский)"
+        } else {
+            "GigaAM v4 (рекомендуется)"
+        };
+        field(&canvas, l.model_field, model_value, state.hover == Some(Hit::Model), &colors, faces);
+
+        // Local server row.
+        if state.hover == Some(Hit::Server) {
+            canvas.round(
+                RECT { right: l.server_toggle.right + 12, ..l.server_row },
+                FIELD_RADIUS,
+                colors.hover,
+                None,
+            );
+        }
+        let server_label =
+            RECT { left: l.card3.left + CARD_PAD, right: l.server_toggle.left - 12, ..l.server_row };
+        canvas.text("Локальный сервер 127.0.0.1:8791", server_label, faces.body, colors.text, true);
+        toggle(&canvas, l.server_toggle, state.server, &colors);
+        canvas.text(
+            "OpenAI-совместимый /v1/audio/transcriptions для других приложений",
+            l.server_hint,
+            faces.small,
+            colors.muted,
+            true,
+        );
+
+        // Footer.
+        canvas.text(&state.status, l.status, faces.small, colors.muted, true);
+        canvas.round(l.save, FIELD_RADIUS, colors.accent, None);
+        canvas.text("Сохранить", l.save, faces.body_semi, colors.on_accent, false);
+        canvas.round(
+            l.cancel,
+            FIELD_RADIUS,
+            if state.hover == Some(Hit::Cancel) { colors.hover } else { colors.card },
+            Some(colors.field_border),
+        );
+        canvas.text("Отмена", l.cancel, faces.body, colors.text, false);
+
+        let _ = BitBlt(hdc, 0, 0, client.right, client.bottom, mem, 0, 0, SRCCOPY);
+        SelectObject(mem, old);
+        let _ = DeleteObject(bitmap);
+        let _ = DeleteDC(mem);
+        let _ = EndPaint(window, &ps);
+    }
+}
+
+fn field(
+    canvas: &Canvas,
+    area: RECT,
+    value: &str,
+    hot: bool,
+    colors: &Palette,
+    faces: &Fonts,
+) {
+    unsafe {
+        canvas.round(
+            area,
+            FIELD_RADIUS,
+            if hot { colors.hover } else { colors.field },
+            Some(colors.field_border),
+        );
+        let text_area = RECT { right: area.right - 30, left: area.left + 12, ..area };
+        canvas.text(value, text_area, faces.body, colors.text, true);
+        chevron(canvas, area, colors.muted);
+    }
+}
+
+// ---------------------------------------------------------------- hit testing
+
+fn hit_test(window: &Ui, p: POINT) -> Option<Hit> {
+    let l = layout(window);
+    if inside(&l.chip, p) || inside(&l.edit, p) {
+        Some(Hit::Edit)
+    } else if inside(&l.auto_row, p) {
+        Some(Hit::Auto)
+    } else if inside(&l.mic_field, p) {
+        Some(Hit::Mic)
+    } else if inside(&l.model_field, p) {
+        Some(Hit::Model)
+    } else if inside(&l.server_row, p) {
+        Some(Hit::Server)
+    } else if inside(&l.save, p) {
+        Some(Hit::Save)
+    } else if inside(&l.cancel, p) {
+        Some(Hit::Cancel)
+    } else {
+        None
+    }
+}
+
+fn refresh_status(window: &mut Ui) {
+    let model = if window.app.engine.is_ready() {
+        "Модель загружена"
+    } else {
+        "Модель не загружена"
+    };
+    let server = if window.server { "сервер включён" } else { "сервер выключен" };
+    window.status = format!("{model} · {server}");
+    window.status_hint = false;
+}
+
+fn local_point(lparam: LPARAM) -> POINT {
+    POINT {
+        x: (lparam.0 & 0xFFFF) as i16 as i32,
+        y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+    }
+}
+
+// ---------------------------------------------------------------- drop-down list
+
+const POPUP_CLASS: windows::core::PCWSTR = windows::core::w!("VCSettingsPopup");
+
+struct Popup {
+    parent: HWND,
+    which: u8,
+    items: Vec<String>,
+    selected: usize,
+    hover: Option<usize>,
+    row_h: i32,
+    pad: i32,
+    tracked: bool,
+}
+
+fn popup(hwnd: HWND) -> Option<&'static mut Popup> {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut Popup;
+    if ptr.is_null() {
+        None
+    } else {
+        Some(unsafe { &mut *ptr })
+    }
+}
+
+fn row_of(state: &Popup, index: usize, width: i32) -> RECT {
+    rect(state.pad, state.pad + index as i32 * state.row_h, width, state.row_h)
+}
+
+fn popup_row_at(state: &Popup, p: POINT, width: i32) -> Option<usize> {
+    (0..state.items.len()).find(|index| inside(&row_of(state, *index, width), p))
+}
+
+fn popup_width(state: &Popup) -> i32 {
+    let parent = ui(state.parent).expect("settings window");
+    layout(parent).mic_field.right - layout(parent).mic_field.left
+}
+
+fn popup_paint(hwnd: HWND) {
+    let Some(state) = popup(hwnd) else { return };
+    let Some(parent) = ui(state.parent) else { return };
+    let colors = palette(parent.dark);
+    let faces = &parent.fonts;
+
+    unsafe {
+        let mut ps = PAINTSTRUCT::default();
+        let hdc = BeginPaint(hwnd, &mut ps);
+        let mut client = RECT::default();
+        let _ = GetClientRect(hwnd, &mut client);
+        let mem = CreateCompatibleDC(hdc);
+        let bitmap = CreateCompatibleBitmap(hdc, client.right, client.bottom);
+        let old = SelectObject(mem, HGDIOBJ(bitmap.0));
+        let canvas = Canvas { hdc: mem };
+
+        canvas.fill(client, colors.bg);
+        canvas.round(client, CARD_RADIUS, colors.card, Some(colors.border));
+        for index in 0..state.items.len() {
+            let row = row_of(state, index, client.right - state.pad * 2);
+            if state.hover == Some(index) {
+                canvas.round(row, FIELD_RADIUS, colors.hover, None);
+            }
+            let text_area = RECT { left: row.left + 32, ..row };
+            canvas.text(&state.items[index], text_area, faces.body, colors.text, true);
+            if index == state.selected {
+                check_mark(&canvas, row, colors.accent);
+            }
+        }
+
+        let _ = BitBlt(hdc, 0, 0, client.right, client.bottom, mem, 0, 0, SRCCOPY);
+        SelectObject(mem, old);
+        let _ = DeleteObject(bitmap);
+        let _ = DeleteDC(mem);
+        let _ = EndPaint(hwnd, &ps);
+    }
+}
+
+unsafe extern "system" fn popup_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_PAINT => {
+            popup_paint(hwnd);
+            LRESULT(0)
+        }
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_MOUSEMOVE => {
+            let point = local_point(lparam);
+            if let Some(state) = popup(hwnd) {
+                let width = state.items_width();
+                let hover = popup_row_at(state, point, width);
+                let changed = state.hover != hover;
+                state.hover = hover;
+                if !state.tracked {
+                    state.tracked = true;
+                    let mut track = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut track);
+                }
+                if changed {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let point = local_point(lparam);
+            let mut chosen = None;
+            let mut parent = HWND(std::ptr::null_mut());
+            if let Some(state) = popup(hwnd) {
+                parent = state.parent;
+                chosen = popup_row_at(state, point, state.items_width());
+            }
+            if let Some(index) = chosen {
+                if let (Some(list), Some(settings)) = (popup(hwnd), ui(parent)) {
+                    if list.which == 0 {
+                        settings.mic_index = index;
+                    } else {
+                        settings.model_index = index;
+                    }
+                }
+            }
+            let _ = DestroyWindow(hwnd);
+            if let Some(settings) = ui(parent) {
+                settings.popup = HWND(std::ptr::null_mut());
+                let _ = InvalidateRect(parent, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_KILLFOCUS => {
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut Popup;
+            if !ptr.is_null() {
+                unsafe {
+                    let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    let state = Box::from_raw(ptr);
+                    if let Some(settings) = ui(state.parent) {
+                        if settings.popup == hwnd {
+                            settings.popup = HWND(std::ptr::null_mut());
+                        }
+                    }
+                    drop(state);
+                }
+            }
+            let _ = ReleaseCapture();
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+impl Popup {
+    fn items_width(&self) -> i32 {
+        popup_width(self) - self.pad * 2
+    }
+}
+
+fn open_popup(window: HWND, which: u8) {
+    let Some(state) = ui(window) else { return };
+    if !state.popup.0.is_null() {
+        unsafe {
+            let _ = DestroyWindow(state.popup);
+        }
+        state.popup = HWND(std::ptr::null_mut());
+    }
+
+    let items = if which == 0 {
+        let mut list = vec!["По умолчанию (системный)".to_string()];
+        list.extend(state.devices.iter().cloned());
+        list
+    } else {
+        vec!["GigaAM v4 (рекомендуется)".to_string(), "GigaAM v3 (русский)".to_string()]
+    };
+    let scale = state.scale;
+    let l = layout(state);
+    let anchor = if which == 0 { l.mic_field } else { l.model_field };
+    let selected = if which == 0 { state.mic_index } else { state.model_index };
+    let row_h = ((ROW_H as f32) * scale).round() as i32;
+    let pad = (10.0f32 * scale).round() as i32;
+    let width = anchor.right - anchor.left;
+    let height = pad * 2 + row_h * items.len() as i32;
+    if items.is_empty() {
+        return;
+    }
+
+    unsafe {
+        let instance = GetModuleHandleW(None).expect("module");
+        let _ = RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(popup_proc),
+            hInstance: instance.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: POPUP_CLASS,
+            ..Default::default()
+        });
+
+        let mut origin = POINT { x: 0, y: 0 };
+        let _ = ClientToScreen(window, &mut origin);
+        let created = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            POPUP_CLASS,
+            windows::core::w!(""),
+            WS_POPUP,
+            origin.x + anchor.left,
+            origin.y + anchor.bottom + (6.0 * scale).round() as i32,
+            width,
+            height,
+            window,
+            None,
+            windows::Win32::Foundation::HINSTANCE(instance.0),
+            None,
+        );
+        let Ok(list) = created else {
+            crate::util::log_error("cannot create the settings drop-down");
+            return;
+        };
+        let boxed = Box::new(Popup {
+            parent: window,
+            which,
+            items,
+            selected,
+            hover: None,
+            row_h,
+            pad,
+            tracked: false,
+        });
+        let raw = Box::into_raw(boxed);
+        SetWindowLongPtrW(list, GWLP_USERDATA, raw as isize);
+        state.popup = list;
+        let region = windows::Win32::Graphics::Gdi::CreateRoundRectRgn(
+            0,
+            0,
+            width + 1,
+            height + 1,
+            (CARD_RADIUS * 2) as i32 * scale as i32,
+            (CARD_RADIUS * 2) as i32 * scale as i32,
+        );
+        let _ = windows::Win32::Graphics::Gdi::SetWindowRgn(list, region, true);
+        let _ = ShowWindow(list, SW_SHOWNOACTIVATE);
+        SetCapture(list);
+        let _ = InvalidateRect(list, None, false);
+    }
+}
+
+// ---------------------------------------------------------------- window
 
 fn ui(hwnd: HWND) -> Option<&'static mut Ui> {
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut Ui;
@@ -61,328 +909,213 @@ fn ui(hwnd: HWND) -> Option<&'static mut Ui> {
     }
 }
 
-fn child(
-    parent: HWND,
-    class: windows::core::PCWSTR,
-    text: &str,
-    style: windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    id: i32,
-) -> HWND {
-    let text = to_wide(text);
+fn apply_frame(window: HWND, dark: bool) {
     unsafe {
-        let hwnd = CreateWindowExW(
-            Default::default(),
-            class,
-            windows::core::PCWSTR(text.as_ptr()),
-            WS_CHILD | WS_VISIBLE | style,
-            x,
-            y,
-            w,
-            h,
-            parent,
-            windows::Win32::UI::WindowsAndMessaging::HMENU(id as *mut std::ffi::c_void),
-            GetModuleHandleW(None).unwrap_or_default(),
-            None,
-        )
-        .unwrap_or_default();
-        let own = UI_FONT.load(std::sync::atomic::Ordering::SeqCst);
-        let font = if own != 0 {
-            windows::Win32::Graphics::Gdi::HFONT(own as *mut std::ffi::c_void)
-        } else {
-            windows::Win32::Graphics::Gdi::HFONT(GetStockObject(DEFAULT_GUI_FONT).0)
-        };
-        let _ = SendMessageW(
-            hwnd,
-            WM_SETFONT,
-            WPARAM(font.0 as usize),
-            LPARAM(1),
+        let corner: u32 = 2; // DWMWCP_ROUND
+        let _ = DwmSetWindowAttribute(
+            window,
+            DWMWINDOWATTRIBUTE(33),
+            &corner as *const u32 as *const c_void,
+            4,
         );
-        hwnd
+        let mode: u32 = if dark { 1 } else { 0 };
+        let _ = DwmSetWindowAttribute(
+            window,
+            DWMWINDOWATTRIBUTE(20), // DWMWA_USE_IMMERSIVE_DARK_MODE
+            &mode as *const u32 as *const c_void,
+            4,
+        );
     }
 }
 
-fn set_text(hwnd: HWND, id: i32, text: &str) {
-    if let Ok(control) = unsafe { GetDlgItem(hwnd, id) } {
-        let wide = to_wide(text);
-        unsafe {
-            let _ = SetWindowTextW(control, windows::core::PCWSTR(wide.as_ptr()));
-        }
-    }
-}
-
-fn combo_select(hwnd: HWND, id: i32, index: i32) {
-    if let Ok(control) = unsafe { GetDlgItem(hwnd, id) } {
-        unsafe {
-            SendMessageW(
-                control,
-                CB_SETCURSEL,
-                WPARAM(index.max(0) as usize),
-                LPARAM(0),
-            );
-        }
-    }
-}
-
-fn combo_add(hwnd: HWND, id: i32, text: &str) {
-    if let Ok(control) = unsafe { GetDlgItem(hwnd, id) } {
-        let wide = to_wide(text);
-        unsafe {
-            SendMessageW(
-                control,
-                CB_ADDSTRING,
-                WPARAM(0),
-                LPARAM(wide.as_ptr() as isize),
-            );
-        }
-    }
-}
-
-fn combo_index(hwnd: HWND, id: i32) -> i32 {
-    if let Ok(control) = unsafe { GetDlgItem(hwnd, id) } {
-        let result = unsafe { SendMessageW(control, CB_GETCURSEL, WPARAM(0), LPARAM(0)) };
-        return result.0 as i32;
-    }
-    -1
-}
-
-fn check(hwnd: HWND, id: i32) -> bool {
-    if let Ok(control) = unsafe { GetDlgItem(hwnd, id) } {
-        let result = unsafe { SendMessageW(control, BM_GETCHECK, WPARAM(0), LPARAM(0)) };
-        return result.0 != 0;
-    }
-    false
-}
-
-fn set_check(hwnd: HWND, id: i32, on: bool) {
-    if let Ok(control) = unsafe { GetDlgItem(hwnd, id) } {
-        unsafe {
-            SendMessageW(
-                control,
-                BM_SETCHECK,
-                WPARAM(if on { 1 } else { 0 }),
-                LPARAM(0),
-            );
-        }
-    }
-}
-
-fn build(window: HWND, app: &Arc<App>, hotkey: Hotkey, devices: Vec<String>) {
-    let static_class = windows::core::w!("STATIC");
-    let button_class = windows::core::w!("BUTTON");
-    let combo_class = windows::core::w!("COMBOBOX");
-
-    let scale = dpi_scale(window);
-    let u = |value: i32| (value as f32 * scale).round() as i32;
-    let pad = u(24);
-    let field_h = u(32);
-    let label_h = u(17);
-    let row_gap = u(52);
-    let field_w = u(432);
-    let half_w = u(206);
-
-    // Segoe UI at 10 pt, scaled for the monitor the window opened on.
-    let font = unsafe {
-        windows::Win32::Graphics::Gdi::CreateFontW(
-            -u(14),
-            0,
-            0,
-            0,
-            400,
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            5,
-            0,
-            windows::core::w!("Segoe UI"),
-        )
+fn save(window: HWND) {
+    let Some(state) = ui(window) else { return };
+    let mic = if state.mic_index == 0 {
+        None
+    } else {
+        state.devices.get(state.mic_index - 1).cloned()
     };
-    UI_FONT.store(font.0 as isize, std::sync::atomic::Ordering::SeqCst);
+    let model = if state.model_index == 1 { "v3" } else { "v4" };
+    let auto_paste = state.auto_paste;
+    let server = state.server;
+    let hotkey = state.hotkey.clone();
+    let app = state.app.clone();
 
-    let mut y = pad;
-    child(window, static_class, "Клавиша записи (удерживать)", Default::default(), pad, y, field_w, label_h, 0);
-    y += u(21);
-    child(
-        window,
-        static_class,
-        &hotkey.describe(),
-        WS_BORDER | WINDOW_STYLE(0x0200), // SS_CENTERIMAGE: text vertically centred
-        pad,
-        y,
-        half_w,
-        field_h,
-        ID_HOTKEY_LABEL,
-    );
-    child(
-        window,
-        button_class,
-        "Изменить…",
-        WS_TABSTOP,
-        pad + half_w + u(12),
-        y,
-        field_w - half_w - u(12),
-        field_h,
-        ID_HOTKEY_BUTTON,
-    );
-    y += row_gap;
-
-    child(window, static_class, "Микрофон", Default::default(), pad, y, field_w, label_h, 0);
-    y += u(21);
-    child(
-        window,
-        combo_class,
-        "",
-        WINDOW_STYLE(CBS_DROPDOWNLIST as u32) | WS_TABSTOP,
-        pad,
-        y,
-        field_w,
-        u(260),
-        ID_MIC_COMBO,
-    );
-    y += row_gap;
-
-    child(window, static_class, "Модель распознавания", Default::default(), pad, y, field_w, label_h, 0);
-    y += u(21);
-    child(
-        window,
-        combo_class,
-        "",
-        WINDOW_STYLE(CBS_DROPDOWNLIST as u32) | WS_TABSTOP,
-        pad,
-        y,
-        field_w,
-        u(160),
-        ID_MODEL_COMBO,
-    );
-    y += row_gap + u(4);
-
-    child(
-        window,
-        button_class,
-        "Вставлять текст автоматически (Ctrl+V)",
-        WS_TABSTOP | WINDOW_STYLE(3),
-        pad,
-        y,
-        field_w,
-        u(24),
-        ID_AUTOPASTE,
-    );
-    y += u(30);
-    child(
-        window,
-        button_class,
-        "Локальный сервер 127.0.0.1:8791",
-        WS_TABSTOP | WINDOW_STYLE(3),
-        pad,
-        y,
-        field_w,
-        u(24),
-        ID_SERVER,
-    );
-
-    // Footer: status on the left, buttons on the right.
-    let button_y = u(CLIENT_HEIGHT) - pad - u(32);
-    child(
-        window,
-        static_class,
-        "",
-        Default::default(),
-        pad,
-        button_y - u(26),
-        field_w,
-        u(18),
-        ID_STATUS,
-    );
-    child(
-        window,
-        button_class,
-        "Отмена",
-        WS_TABSTOP,
-        u(CLIENT_WIDTH) - pad - u(110),
-        button_y,
-        u(110),
-        u(32),
-        ID_CANCEL,
-    );
-    child(
-        window,
-        button_class,
-        "Сохранить",
-        WS_TABSTOP | WINDOW_STYLE(1), // BS_DEFPUSHBUTTON
-        u(CLIENT_WIDTH) - pad - u(110) - u(12) - u(120),
-        button_y,
-        u(120),
-        u(32),
-        ID_SAVE,
-    );
-
-    // Populate combos.
-    combo_add(window, ID_MIC_COMBO, "По умолчанию (системный)");
-    for device in &devices {
-        combo_add(window, ID_MIC_COMBO, device);
-    }
-    combo_add(window, ID_MODEL_COMBO, "GigaAM v4 (рекомендуется)");
-    combo_add(window, ID_MODEL_COMBO, "GigaAM v3 (русский)");
-
-    let (mic_index, model_index, auto_paste, server) = {
-        let settings = app.settings.lock().expect("settings");
-        let mic_index = settings
-            .microphone
-            .as_ref()
-            .and_then(|name| devices.iter().position(|d| d == name))
-            .map(|index| index as i32 + 1)
-            .unwrap_or(0);
-        let model_index = if settings.model == "v3" { 1 } else { 0 };
-        (mic_index, model_index, settings.auto_paste, settings.server_enabled)
+    let (model_changed, server_changed) = {
+        let Ok(mut settings) = app.settings.lock() else { return };
+        let model_changed = settings.model != model;
+        let server_changed = settings.server_enabled != server;
+        settings.microphone = mic;
+        settings.model = model.to_string();
+        settings.auto_paste = auto_paste;
+        settings.server_enabled = server;
+        settings.hotkey = hotkey.clone();
+        settings.save();
+        (model_changed, server_changed)
     };
-    combo_select(window, ID_MIC_COMBO, mic_index);
-    combo_select(window, ID_MODEL_COMBO, model_index);
-    set_check(window, ID_AUTOPASTE, auto_paste);
-    set_check(window, ID_SERVER, server);
-    let ready = if app.engine.is_ready() { "модель загружена" } else { "модель не загружена" };
-    let server_state = if server { "сервер включён" } else { "сервер выключен" };
-    set_text(window, ID_STATUS, &format!("{ready} · {server_state}"));
+    hotkey::update_hotkey(hotkey);
+    if model_changed {
+        app.apply_model();
+    }
+    if server_changed {
+        app.apply_server();
+    }
+    app.update_tip();
+    unsafe {
+        let _ = DestroyWindow(window);
+    }
 }
 
-unsafe extern "system" fn wnd_proc(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+unsafe extern "system" fn wnd_proc(
+    window: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     match msg {
-        WM_COMMAND => {
-            let id = (wparam.0 & 0xFFFF) as i32;
-            match id {
-                ID_HOTKEY_BUTTON => {
-                    if let Some(state) = ui(window) {
-                        state.capturing = true;
-                        hotkey::set_capturing(true);
-                        set_text(window, ID_HOTKEY_LABEL, "Нажмите сочетание…");
-                        set_text(window, ID_STATUS, "Нажмите клавишу вместе с нужными модификаторами");
-                    }
+        WM_PAINT => {
+            paint(window);
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let point = local_point(lparam);
+            if let Some(state) = ui(window) {
+                let hover = hit_test(state, point);
+                if state.hover != hover {
+                    state.hover = hover;
+                    let _ = InvalidateRect(window, None, false);
                 }
-                ID_SAVE => save(window),
-                ID_CANCEL => {
-                    let _ = unsafe { DestroyWindow(window) };
-                }
-                _ => {}
             }
             LRESULT(0)
         }
-        WM_CREATE => LRESULT(0),
+        WM_LBUTTONDOWN => {
+            let point = local_point(lparam);
+            if let Some(state) = ui(window) {
+                if !state.popup.0.is_null() {
+                    let _ = DestroyWindow(state.popup);
+                }
+                let target = hit_test(state, point);
+                state.pressed = target;
+                if target == Some(Hit::Edit) && !state.capturing {
+                    state.capturing = true;
+                    hotkey::set_capturing(true);
+                    state.status = "Нажмите сочетание клавиш".to_string();
+                    state.status_hint = true;
+                }
+                let _ = InvalidateRect(window, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let point = local_point(lparam);
+            let action = ui(window).and_then(|state| {
+                let target = hit_test(state, point);
+                let pressed = state.pressed.take();
+                if pressed.is_some() && pressed == target { target } else { None }
+            });
+            match action {
+                Some(Hit::Auto) => {
+                    if let Some(state) = ui(window) {
+                        state.auto_paste = !state.auto_paste;
+                        let _ = InvalidateRect(window, None, false);
+                    }
+                }
+                Some(Hit::Server) => {
+                    if let Some(state) = ui(window) {
+                        state.server = !state.server;
+                        refresh_status(state);
+                        let _ = InvalidateRect(window, None, false);
+                    }
+                }
+                Some(Hit::Mic) => open_popup(window, 0),
+                Some(Hit::Model) => open_popup(window, 1),
+                Some(Hit::Save) => save(window),
+                Some(Hit::Cancel) => {
+                    let _ = DestroyWindow(window);
+                }
+                Some(Hit::Edit) | None => {}
+            }
+            LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            let mut cursor = POINT::default();
+            let _ = GetCursorPos(&mut cursor);
+            let mut origin = POINT::default();
+            let _ = ScreenToClient(window, &mut origin);
+            let local = POINT { x: cursor.x - origin.x, y: cursor.y - origin.y };
+            if ui(window).map(|state| hit_test(state, local).is_some()).unwrap_or(false) {
+                SetCursor(LoadCursorW(None, IDC_HAND).unwrap_or_default());
+                return LRESULT(1);
+            }
+            unsafe { DefWindowProcW(window, msg, wparam, lparam) }
+        }
+        WM_KEYDOWN => {
+            let key = wparam.0 as u32;
+            if key == 0x1B {
+                if let Some(state) = ui(window) {
+                    if !state.popup.0.is_null() {
+                        let _ = DestroyWindow(state.popup);
+                        return LRESULT(0);
+                    }
+                    if state.capturing {
+                        state.capturing = false;
+                        hotkey::set_capturing(false);
+                        refresh_status(state);
+                        let _ = InvalidateRect(window, None, false);
+                        return LRESULT(0);
+                    }
+                }
+                let _ = DestroyWindow(window);
+                return LRESULT(0);
+            }
+            if key == 0x0D && ui(window).map(|state| !state.capturing).unwrap_or(false) {
+                save(window);
+                return LRESULT(0);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            // Model loading finishes a second or two after the window opens, so the
+            // status has to follow it instead of freezing at creation time.
+            if let Some(state) = ui(window) {
+                if !state.status_hint {
+                    let before = state.status.clone();
+                    refresh_status(state);
+                    if state.status != before {
+                        let _ = InvalidateRect(window, None, false);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_SETTINGCHANGE => {
+            if let Some(state) = ui(window) {
+                let dark = system_dark();
+                if state.dark != dark {
+                    state.dark = dark;
+                    apply_frame(window, dark);
+                    let _ = InvalidateRect(window, None, false);
+                }
+            }
+            LRESULT(0)
+        }
         WM_CLOSE => {
-            let _ = unsafe { DestroyWindow(window) };
+            let _ = DestroyWindow(window);
             LRESULT(0)
         }
         WM_DESTROY => {
+            let _ = KillTimer(window, STATUS_TIMER);
             hotkey::set_capturing(false);
             let ptr = unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) } as *mut Ui;
             if !ptr.is_null() {
                 unsafe {
                     let _ = SetWindowLongPtrW(window, GWLP_USERDATA, 0);
-                    drop(Box::from_raw(ptr));
+                    let state = Box::from_raw(ptr);
+                    if !state.popup.0.is_null() {
+                        let _ = DestroyWindow(state.popup);
+                    }
+                    state.fonts.drop_all();
                 }
             }
             SETTINGS_HWND.store(0, Ordering::SeqCst);
@@ -392,129 +1125,124 @@ unsafe extern "system" fn wnd_proc(window: HWND, msg: u32, wparam: WPARAM, lpara
     }
 }
 
-fn save(window: HWND) {
-    let state = match ui(window) {
-        Some(state) => state,
-        None => return,
-    };
-    let mic_index = combo_index(window, ID_MIC_COMBO);
-    let model_index = combo_index(window, ID_MODEL_COMBO);
-    let auto_paste = check(window, ID_AUTOPASTE);
-    let server = check(window, ID_SERVER);
-    let mic = if mic_index <= 0 {
-        None
-    } else {
-        state.devices.get(mic_index as usize - 1).cloned()
-    };
-    let model = if model_index == 1 { "v3" } else { "v4" };
-    let (model_changed, server_changed) = {
-        let mut settings = match state.app.settings.lock() {
-            Ok(settings) => settings,
-            Err(_) => return,
-        };
-        let model_changed = settings.model != model;
-        let server_changed = settings.server_enabled != server;
-        settings.microphone = mic;
-        settings.model = model.to_string();
-        settings.auto_paste = auto_paste;
-        settings.server_enabled = server;
-        settings.hotkey = state.hotkey.clone();
-        settings.save();
-        (model_changed, server_changed)
-    };
-    hotkey::update_hotkey(state.hotkey.clone());
-    if model_changed {
-        state.app.apply_model();
-    }
-    if server_changed {
-        state.app.apply_server();
-    }
-    state.app.update_tip();
-    let _ = unsafe { DestroyWindow(window) };
-}
-
 /// Opens (or focuses) the settings window.
 pub fn open(app: Arc<App>) {
     let existing = SETTINGS_HWND.load(Ordering::SeqCst);
     if existing != 0 {
-        let hwnd = HWND(existing as *mut std::ffi::c_void);
+        let hwnd = HWND(existing as *mut c_void);
         unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
+            let _ = SetForegroundWindow(hwnd);
         }
         return;
     }
     unsafe {
+        let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        );
         let instance = GetModuleHandleW(None).expect("module");
         let class_name = windows::core::w!("VCSettingsWindow");
-        let wc = WNDCLASSW {
+        let dark = system_dark();
+        let _ = RegisterClassW(&WNDCLASSW {
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(wnd_proc),
             hInstance: instance.into(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             lpszClassName: class_name,
-            // White background so the static labels blend with the window instead of
-            // showing the default dialog-grey band behind their text.
-            hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH((15 + 1) as *mut std::ffi::c_void),
+            hbrBackground: CreateSolidBrush(palette(dark).bg),
             ..Default::default()
-        };
-        let _ = RegisterClassW(&wc);
+        });
         let window = match CreateWindowExW(
-            Default::default(),
+            WS_EX_APPWINDOW,
             class_name,
             windows::core::w!("VoiceCapture — настройки"),
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            460,
-            336,
+            DESIGN_W + 16,
+            DESIGN_H + 40,
             None,
             None,
             windows::Win32::Foundation::HINSTANCE(instance.0),
             None,
         ) {
-            Ok(window) => {
-                // The frame eats a different amount of pixels at every DPI, so size the window
-                // from the client area the controls actually need.
-                let mut outer = RECT::default();
-                let mut client = RECT::default();
-                let _ = GetWindowRect(window, &mut outer);
-                let _ = GetClientRect(window, &mut client);
-                let frame_w = (outer.right - outer.left) - (client.right - client.left);
-                let frame_h = (outer.bottom - outer.top) - (client.bottom - client.top);
-                let _ = SetWindowPos(
-                    window,
-                    None,
-                    0,
-                    0,
-                    (CLIENT_WIDTH as f32 * dpi_scale(window)).round() as i32 + frame_w,
-                    (CLIENT_HEIGHT as f32 * dpi_scale(window)).round() as i32 + frame_h,
-                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-                );
-                window
-            }
+            Ok(window) => window,
             Err(err) => {
                 crate::util::log_error(&format!("cannot create settings window: {err}"));
                 return;
             }
         };
+
+        let scale = dpi_scale(window);
         let (hotkey, devices) = {
             let settings = app.settings.lock().expect("settings");
             (settings.hotkey.clone(), crate::audio::list_inputs())
         };
         let names: Vec<String> = devices.iter().map(|d| d.name.clone()).collect();
-        let state = Box::new(Ui {
+        let (mic_index, model_index, auto_paste, server) = {
+            let settings = app.settings.lock().expect("settings");
+            let mic_index = settings
+                .microphone
+                .as_ref()
+                .and_then(|name| names.iter().position(|d| d == name))
+                .map(|index| index + 1)
+                .unwrap_or(0);
+            (
+                mic_index,
+                if settings.model == "v3" { 1 } else { 0 },
+                settings.auto_paste,
+                settings.server_enabled,
+            )
+        };
+        let mut state = Box::new(Ui {
             app,
             hotkey,
             capturing: false,
             devices: names,
+            mic_index,
+            model_index,
+            auto_paste,
+            server,
+            status: String::new(),
+            status_hint: false,
+            hover: None,
+            pressed: None,
+            popup: HWND(std::ptr::null_mut()),
+            dark,
+            scale,
+            fonts: fonts(scale),
         });
+        refresh_status(&mut state);
         let raw = Box::into_raw(state);
         SetWindowLongPtrW(window, GWLP_USERDATA, raw as isize);
-        let state = &*raw;
-        build(window, &state.app, state.hotkey.clone(), state.devices.clone());
+
+        // The client area is the design size times DPI; the frame adds an unknown amount.
+        let mut outer = RECT::default();
+        let mut client = RECT::default();
+        let _ = GetWindowRect(window, &mut outer);
+        let _ = GetClientRect(window, &mut client);
+        let frame_w = (outer.right - outer.left) - (client.right - client.left);
+        let frame_h = (outer.bottom - outer.top) - (client.bottom - client.top);
+        let width = (DESIGN_W as f32 * scale).round() as i32 + frame_w;
+        let height = (DESIGN_H as f32 * scale).round() as i32 + frame_h;
+        let screen_w = GetSystemMetrics(SM_CXSCREEN);
+        let screen_h = GetSystemMetrics(SM_CYSCREEN);
+        let _ = SetWindowPos(
+            window,
+            None,
+            (screen_w - width) / 2,
+            (screen_h - height) / 2,
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+
+        crate::icon::apply_window_icon(window);
+        apply_frame(window, dark);
         SETTINGS_HWND.store(window.0 as isize, Ordering::SeqCst);
         let _ = ShowWindow(window, SW_SHOW);
-        let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(window);
+        let _ = SetForegroundWindow(window);
+        let _ = SetTimer(window, STATUS_TIMER, 800, None);
+        let _ = InvalidateRect(window, None, true);
     }
 }
 
@@ -523,7 +1251,7 @@ pub fn on_captured(_app: &Arc<App>, captured: Hotkey) {
     if raw == 0 {
         return;
     }
-    let window = HWND(raw as *mut std::ffi::c_void);
+    let window = HWND(raw as *mut c_void);
     if let Some(state) = ui(window) {
         if !state.capturing {
             return;
@@ -531,11 +1259,10 @@ pub fn on_captured(_app: &Arc<App>, captured: Hotkey) {
         state.capturing = false;
         state.hotkey = captured;
         hotkey::set_capturing(false);
-    }
-    if let Some(state) = ui(window) {
-        let text = state.hotkey.describe();
-        set_text(window, ID_HOTKEY_LABEL, &text);
-        set_text(window, ID_STATUS, "Нажмите «Сохранить», чтобы применить");
+        refresh_status(state);
+        unsafe {
+            let _ = InvalidateRect(window, None, false);
+        }
     }
 }
 
@@ -544,12 +1271,8 @@ pub fn on_modifiers(ctrl: bool, alt: bool, shift: bool, win: bool) {
     if raw == 0 {
         return;
     }
-    let window = HWND(raw as *mut std::ffi::c_void);
-    let captured = match ui(window) {
-        Some(state) if state.capturing => state.capturing,
-        _ => false,
-    };
-    if !captured {
+    let window = HWND(raw as *mut c_void);
+    if !ui(window).map(|state| state.capturing).unwrap_or(false) {
         return;
     }
     let mut parts = Vec::new();
@@ -568,5 +1291,11 @@ pub fn on_modifiers(ctrl: bool, alt: bool, shift: bool, win: bool) {
     if parts.is_empty() {
         return;
     }
-    set_text(window, ID_HOTKEY_LABEL, &format!("{}+…", parts.join("+")));
+    if let Some(state) = ui(window) {
+        state.status = format!("{}+…", parts.join("+"));
+        state.status_hint = true;
+        unsafe {
+            let _ = InvalidateRect(window, None, false);
+        }
+    }
 }

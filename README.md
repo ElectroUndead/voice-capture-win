@@ -45,11 +45,19 @@ One icon set is generated from the artwork of the macOS app (`Resources/AppIcon.
 
 Regenerate with `python scripts/make_icons.py`; the build embeds `assets/icon.ico`
 automatically, so the file manager, taskbar, Alt+Tab and every dialog show the same badge.
+The dark tile is kept at every size — a bare white microphone vanishes on a light taskbar —
+so the 16 px title bar and tray icons read on both light and dark shells.
 
-The process is per-monitor DPI aware: the overlay and the settings window scale with the
-display instead of being stretched by Windows. The overlay is a 600×112 rounded card with
-a status dot, a level meter and a two-line live preview; the settings window uses Segoe UI
-throughout and shows model and server state live.
+The executable also embeds an application manifest (`build.rs`): Common Controls v6, so any
+stock control or message box is themed instead of looking like Windows 95, plus per-monitor
+v2 DPI awareness and Win10/11 OS identity.
+
+The settings window is painted by the app itself rather than built from stock controls:
+`src/settings_ui.rs` draws rounded cards, pill switches, flat buttons, its own rounded
+drop-down and a live status line, and picks a light or dark palette from
+`AppsUseLightTheme`, following theme changes while open. DWM rounds the frame and paints a
+dark title bar in dark mode. The overlay is a 600×112 card with a status dot, a level meter
+and a two-line live preview, in the same visual language.
 
 ## Requirements
 
