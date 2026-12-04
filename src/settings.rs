@@ -28,6 +28,9 @@ pub struct Settings {
     /// Keep the transcript in the clipboard (always true; reserved for a "paste only" mode).
     #[serde(default = "default_true")]
     pub copy_to_clipboard: bool,
+    /// Launch automatically when signing in to Windows.
+    #[serde(default = "default_true")]
+    pub autostart: bool,
     /// Recognition threads handed to sherpa-onnx.
     #[serde(default = "default_threads")]
     pub threads: usize,
@@ -124,6 +127,7 @@ impl Default for Settings {
             language: default_language(),
             auto_paste: true,
             copy_to_clipboard: true,
+            autostart: true,
             threads: default_threads(),
             cloud: CloudSettings::default(),
         }
@@ -221,4 +225,29 @@ pub fn key_name(vk: u32) -> String {
         }
     };
     name
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_settings_enables_autostart() {
+        assert!(Settings::default().autostart);
+    }
+
+    #[test]
+    fn missing_autostart_field_defaults_to_true() {
+        let parsed: Settings = serde_json::from_str(r#"{"server_port": 8791}"#).unwrap();
+        assert!(parsed.autostart);
+    }
+
+    #[test]
+    fn autostart_round_trips_through_json() {
+        let mut settings = Settings::default();
+        settings.autostart = false;
+        let json = serde_json::to_string(&settings).unwrap();
+        let decoded: Settings = serde_json::from_str(&json).unwrap();
+        assert!(!decoded.autostart);
+    }
 }

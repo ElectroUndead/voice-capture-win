@@ -51,6 +51,7 @@ enum Hit {
     Mic,
     Model,
     Server,
+    Autostart,
     Save,
     Cancel,
 }
@@ -71,6 +72,7 @@ struct Ui {
     model_index: usize,
     auto_paste: bool,
     server: bool,
+    autostart: bool,
     status: String,
     status_hint: bool,
     hover: Option<Hit>,
@@ -86,7 +88,7 @@ static SETTINGS_HWND: AtomicIsize = AtomicIsize::new(0);
 // ---------------------------------------------------------------- design units
 
 const DESIGN_W: i32 = 520;
-const DESIGN_H: i32 = 568;
+const DESIGN_H: i32 = 686;
 const PAD: i32 = 24;
 const CARD_PAD: i32 = 18;
 const ROW_H: i32 = 36;
@@ -191,6 +193,10 @@ struct Layout {
     server_row: RECT,
     server_toggle: RECT,
     server_hint: RECT,
+    head4: RECT,
+    card4: RECT,
+    autostart_row: RECT,
+    autostart_toggle: RECT,
     status: RECT,
     save: RECT,
     cancel: RECT,
@@ -241,7 +247,16 @@ fn layout(window: &Ui) -> Layout {
     let server_toggle =
         rect(pad + card_w - u(CARD_PAD) - u(46), s1 + (row_h - u(26)) / 2, u(46), u(26));
     let server_hint = rect(pad + u(CARD_PAD), s1 + row_h, card_w - u(CARD_PAD * 2), u(18));
-    y = card3.bottom + u(20);
+    y = card3.bottom + u(22);
+
+    let head4 = rect(pad, y, card_w, u(16));
+    y += u(24);
+    let card4 = rect(pad, y, card_w, u(CARD_PAD * 2) + row_h);
+    let a1 = y + u(CARD_PAD);
+    let autostart_row = rect(pad, a1, card_w, row_h);
+    let autostart_toggle =
+        rect(pad + card_w - u(CARD_PAD) - u(46), a1 + (row_h - u(26)) / 2, u(46), u(26));
+    y = card4.bottom + u(20);
 
     // The status gets its own full-width row: "модель загружена · сервер включён" does not
     // fit beside the buttons at any DPI.
@@ -268,6 +283,10 @@ fn layout(window: &Ui) -> Layout {
         server_row,
         server_toggle,
         server_hint,
+        head4,
+        card4,
+        autostart_row,
+        autostart_toggle,
         status,
         save,
         cancel,
@@ -438,10 +457,11 @@ fn paint(window: HWND) {
             ("ДИКТОВКА", l.head1),
             ("РАСПОЗНАВАНИЕ", l.head2),
             ("ЛОКАЛЬНЫЙ СЕРВЕР", l.head3),
+            ("СИСТЕМА", l.head4),
         ] {
             canvas.text(heading, area, faces.small_semi, colors.muted, true);
         }
-        for card in [l.card1, l.card2, l.card3] {
+        for card in [l.card1, l.card2, l.card3, l.card4] {
             canvas.round(card, CARD_RADIUS, colors.card, Some(colors.border));
         }
 
@@ -540,6 +560,29 @@ fn paint(window: HWND) {
             true,
         );
 
+        // System / autostart row.
+        if state.hover == Some(Hit::Autostart) {
+            canvas.round(
+                RECT { right: l.autostart_toggle.right + 12, ..l.autostart_row },
+                FIELD_RADIUS,
+                colors.hover,
+                None,
+            );
+        }
+        let autostart_label = RECT {
+            left: l.card4.left + CARD_PAD,
+            right: l.autostart_toggle.left - 12,
+            ..l.autostart_row
+        };
+        canvas.text(
+            "Запускать при входе в Windows",
+            autostart_label,
+            faces.body,
+            colors.text,
+            true,
+        );
+        toggle(&canvas, l.autostart_toggle, state.autostart, &colors);
+
         // Footer.
         canvas.text(&state.status, l.status, faces.small, colors.muted, true);
         canvas.round(l.save, FIELD_RADIUS, colors.accent, None);
@@ -595,6 +638,8 @@ fn hit_test(window: &Ui, p: POINT) -> Option<Hit> {
         Some(Hit::Model)
     } else if inside(&l.server_row, p) {
         Some(Hit::Server)
+    } else if inside(&l.autostart_row, p) {
+        Some(Hit::Autostart)
     } else if inside(&l.save, p) {
         Some(Hit::Save)
     } else if inside(&l.cancel, p) {
@@ -907,20 +952,23 @@ fn save(window: HWND) {
     let model = if state.model_index == 1 { "v3" } else { "v4" };
     let auto_paste = state.auto_paste;
     let server = state.server;
+    let autostart = state.autostart;
     let hotkey = state.hotkey.clone();
     let app = state.app.clone();
 
-    let (model_changed, server_changed) = {
+    let (model_changed, server_changed, autostart_changed) = {
         let Ok(mut settings) = app.settings.lock() else { return };
         let model_changed = settings.model != model;
         let server_changed = settings.server_enabled != server;
+        let autostart_changed = settings.autostart != autostart;
         settings.microphone = mic;
         settings.model = model.to_string();
         settings.auto_paste = auto_paste;
         settings.server_enabled = server;
+        settings.autostart = autostart;
         settings.hotkey = hotkey.clone();
         settings.save();
-        (model_changed, server_changed)
+        (model_changed, server_changed, autostart_changed)
     };
     hotkey::update_hotkey(hotkey);
     if model_changed {
@@ -928,6 +976,11 @@ fn save(window: HWND) {
     }
     if server_changed {
         app.apply_server();
+    }
+    if autostart_changed {
+        if let Err(err) = crate::autostart::set_enabled(autostart) {
+            crate::util::log_warn(&format!("cannot update autostart: {err}"));
+        }
     }
     app.update_tip();
     unsafe {
@@ -993,6 +1046,12 @@ unsafe extern "system" fn wnd_proc(
                     if let Some(state) = ui(window) {
                         state.server = !state.server;
                         refresh_status(state);
+                        let _ = InvalidateRect(window, None, false);
+                    }
+                }
+                Some(Hit::Autostart) => {
+                    if let Some(state) = ui(window) {
+                        state.autostart = !state.autostart;
                         let _ = InvalidateRect(window, None, false);
                     }
                 }
@@ -1147,7 +1206,7 @@ pub fn open(app: Arc<App>) {
             (settings.hotkey.clone(), crate::audio::list_inputs())
         };
         let names: Vec<String> = devices.iter().map(|d| d.name.clone()).collect();
-        let (mic_index, model_index, auto_paste, server) = {
+        let (mic_index, model_index, auto_paste, server, autostart) = {
             let settings = app.settings.lock().expect("settings");
             let mic_index = settings
                 .microphone
@@ -1160,6 +1219,7 @@ pub fn open(app: Arc<App>) {
                 if settings.model == "v3" { 1 } else { 0 },
                 settings.auto_paste,
                 settings.server_enabled,
+                settings.autostart,
             )
         };
         let mut state = Box::new(Ui {
@@ -1171,6 +1231,7 @@ pub fn open(app: Arc<App>) {
             model_index,
             auto_paste,
             server,
+            autostart,
             status: String::new(),
             status_hint: false,
             hover: None,

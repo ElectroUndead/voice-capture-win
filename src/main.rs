@@ -3,6 +3,7 @@
 
 mod app;
 mod audio;
+mod autostart;
 mod gdiplus;
 mod history;
 mod hotkey;
@@ -208,6 +209,9 @@ fn enable_dpi_awareness() {
 fn run_gui(open_settings: bool) {
     enable_dpi_awareness();
     let settings = Settings::load();
+    if std::env::var_os("VC_OVERLAY_DEMO").is_none() {
+        autostart::sync(settings.autostart);
+    }
     let engine = Engine::new();
     let app = App::new(engine, settings.clone());
 

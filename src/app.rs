@@ -37,6 +37,7 @@ pub const CMD_SERVER_TOGGLE: usize = 70;
 pub const CMD_MODEL_DOWNLOAD: usize = 71;
 pub const CMD_MODELS_FOLDER: usize = 72;
 pub const CMD_OPEN_LOG: usize = 73;
+pub const CMD_AUTOSTART_TOGGLE: usize = 74;
 pub const CMD_SETTINGS: usize = 80;
 pub const CMD_RESTART: usize = 81;
 pub const CMD_QUIT: usize = 82;
@@ -629,6 +630,12 @@ impl App {
                 menu_flags(true, settings.server_enabled),
                 &format!("Сервер 127.0.0.1:{} ", settings.server_port),
             );
+            append(
+                menu,
+                CMD_AUTOSTART_TOGGLE,
+                menu_flags(true, settings.autostart),
+                "Запускать с Windows",
+            );
             if stt::detect_model_for(&util::models_root(), &settings.model).is_none() {
                 append(menu, CMD_MODEL_DOWNLOAD, MF_STRING, "Скачать модель GigaAM…");
             }
@@ -706,6 +713,17 @@ impl App {
                 };
                 self.apply_server();
                 log_info(&format!("ASR server enabled = {enabled}"));
+            }
+            CMD_AUTOSTART_TOGGLE => {
+                let enabled = {
+                    let mut settings = self.settings.lock().expect("settings");
+                    settings.autostart = !settings.autostart;
+                    settings.save();
+                    settings.autostart
+                };
+                if let Err(err) = crate::autostart::set_enabled(enabled) {
+                    log_warn(&format!("cannot update autostart: {err}"));
+                }
             }
             CMD_MODEL_DOWNLOAD => self.download_model(),
             CMD_MODELS_FOLDER => self.open_models_folder(),
